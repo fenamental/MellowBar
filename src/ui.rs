@@ -609,6 +609,9 @@ fn scale_row(
     label: &str,
     desc: &str,
     value: u32,
+    min: u32,
+    max: u32,
+    hit: Hit,
     a: f32,
     interactive: bool,
     view_y: f32,
@@ -649,7 +652,8 @@ fn scale_row(
     let tx = x + 12.0;
     let tw = w - 24.0;
     let ty = y + 43.0;
-    let f = ((value.saturating_sub(80)) as f32 / 120.0).clamp(0.0, 1.0);
+    let span = max.saturating_sub(min).max(1) as f32;
+    let f = ((value.saturating_sub(min)) as f32 / span).clamp(0.0, 1.0);
     r.fill_rrect(tx, ty, tw, 3.5, 1.8, p.ov(0.13).mul_a(a));
     r.fill_rrect(tx, ty, tw * f, 3.5, 1.8, accent_color().mul_a(a));
     r.fill_circle(tx + tw * f, ty + 1.75, 7.0, accent_color().mul_a(a));
@@ -659,7 +663,7 @@ fn scale_row(
         interactive,
         view_y,
         view_h,
-        Hit::UiScale,
+        hit,
         Rect4::new(tx, ty - 9.0, tw, 22.0),
     );
 }
@@ -8188,6 +8192,28 @@ fn settings_view(r: &mut Renderer, app: &mut App, px: f32, py: f32, pw: f32, ph:
         "Размер острова",
         "Текст, иконки и отступы. Применяется сразу",
         app.settings.ui_scale,
+        80,
+        200,
+        Hit::UiScale,
+        a,
+        interactive,
+        view_y,
+        view_h,
+    );
+    y += 56.0;
+    scale_row(
+        r,
+        app,
+        &p,
+        x,
+        y,
+        w,
+        "Ширина острова",
+        "Насколько широко раскрывается остров",
+        app.settings.width,
+        100,
+        160,
+        Hit::IslandWidth,
         a,
         interactive,
         view_y,

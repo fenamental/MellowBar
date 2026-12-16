@@ -603,9 +603,13 @@ fn main() {
         let dpi = GetDpiForSystem();
         // The user-facing interface scale multiplies the system DPI: the whole
         // island (text, icons, spacing) grows together, so nothing is clipped.
-        let ui_pct = system::load_settings().ui_scale.clamp(80, 200) as f32 / 100.0;
+        let boot = system::load_settings();
+        let ui_pct = boot.ui_scale.clamp(80, 200) as f32 / 100.0;
         let mut scale = dpi as f32 / 96.0 * ui_pct;
-        let win_w = (WIN_W * scale).round() as i32;
+        // Start with the window wide enough for the saved panel width.
+        let boot_panel_w = app::PANEL_W * (boot.width.clamp(100, 160) as f32 / 100.0);
+        let mut win_w_now = WIN_W.max(boot_panel_w + 40.0);
+        let win_w = (win_w_now * scale).round() as i32;
         let win_h = (WIN_H_MAX * scale).round() as i32;
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let mut win_x = (screen_w - win_w) / 2;
@@ -667,7 +671,7 @@ fn main() {
         DragAcceptFiles(hwnd, true);
         add_tray(hwnd, app_icon);
 
-        let mut renderer = match Renderer::new(WIN_W + app::MIXER_W, WIN_H_MAX, scale) {
+        let mut renderer = match Renderer::new(app::WIN_W_MAX + app::MIXER_W, WIN_H_MAX, scale) {
             Ok(r) => r,
             Err(_) => {
                 let _ = DestroyWindow(hwnd);
@@ -680,6 +684,22 @@ fn main() {
         ui::draw(&mut renderer, app);
         renderer.end();
         renderer.present_size(hwnd, app.window_w(), app.window_h());
+        // `present_size` may have grown the window to the saved panel width;
+        // keep the island centred on the screen.
+        if (app.win_w() - win_w_now).abs() > 0.5 {
+            win_w_now = app.win_w();
+            let wpx = (win_w_now * scale).round() as i32;
+            win_x = (screen_w - wpx) / 2;
+            let _ = SetWindowPos(
+                hwnd,
+                HWND(std::ptr::null_mut()),
+                win_x,
+                win_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
         let mut msg = MSG::default();
@@ -700,11 +720,28 @@ fn main() {
             // render surface once and keep the island centred at the top.
             if (app.scale - scale).abs() > 0.0005 {
                 scale = app.scale;
-                if let Ok(fresh) = Renderer::new(WIN_W + app::MIXER_W, WIN_H_MAX, scale) {
+                if let Ok(fresh) = Renderer::new(app::WIN_W_MAX + app::MIXER_W, WIN_H_MAX, scale) {
                     renderer = fresh;
                 }
-                let new_w = (WIN_W * scale).round() as i32;
+                let new_w = (win_w_now * scale).round() as i32;
                 win_x = (screen_w - new_w) / 2;
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND(std::ptr::null_mut()),
+                    win_x,
+                    win_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                app.dirty = true;
+            }
+            // The width slider widens the panel; the layered window follows, so
+            // recentre it around the panel without touching the scale.
+            if (app.win_w() - win_w_now).abs() > 0.5 {
+                win_w_now = app.win_w();
+                let wpx = (win_w_now * scale).round() as i32;
+                win_x = (screen_w - wpx) / 2;
                 let _ = SetWindowPos(
                     hwnd,
                     HWND(std::ptr::null_mut()),
@@ -876,6 +913,8 @@ fn snapshots(dir: &str) {
     // Ignore the live profile's "hide idle dots" preference so the privacy-dot
     // scenes are always meaningful.
     app.settings.hide_idle_dots = false;
+    // Snapshots stay at the classic width so the docs keep their framing.
+    app.settings.width = 100;
     // Holiday decoration is opt-in for snapshots; only the dedicated scenes
     // below switch it on.
     app.settings.new_year_snow = false;

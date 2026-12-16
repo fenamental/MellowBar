@@ -46,6 +46,10 @@ const BAND_TILT_DB: [f32; EQ_BARS] = [0.0, 0.0, 3.0, 6.0, 9.0, 12.0];
 pub const TOAST_MIN_W: f32 = 120.0;
 pub const TOAST_MAX_W: f32 = 300.0;
 pub const PANEL_W: f32 = 460.0;
+/// Widest the expanded panel can get with the width slider (160 %).
+pub const PANEL_W_MAX: f32 = PANEL_W * 1.6;
+/// Widest window we ever present: the widest panel plus room for its shadow.
+pub const WIN_W_MAX: f32 = PANEL_W_MAX + 40.0;
 pub const PANEL_H: f32 = 176.0;
 /// The redesigned player card: large cover, title, progress and a mixer row.
 pub const MUSIC_PANEL_H: f32 = 286.0;
@@ -392,6 +396,8 @@ pub enum Hit {
     EqGain,
     /// Interface scale slider (80..=200 %).
     UiScale,
+    /// Expanded island width slider (100..=160 %).
+    IslandWidth,
     ToggleAutostart,
     ToggleHideGames,
     /// "Прятать" (true) / "Оставлять" (false) for the selected-app list.
@@ -3881,13 +3887,13 @@ impl App {
 
     pub fn panel_geom(&self) -> (f32, f32, f32, f32, f32) {        let e = self.t.clamp(0.0, 1.0);
         let collapsed_w = lerp(self.pill_w, self.toast_w, self.toast_a.clamp(0.0, 1.0));
-        let w = lerp(collapsed_w, PANEL_W, e);
+        let w = lerp(collapsed_w, self.panel_w(), e);
         let ta = self.toast_a.clamp(0.0, 1.0);
         let collapsed_h = lerp(PILL_H, TOAST_H, ta);
         let collapsed_r = lerp(PILL_H / 2.0, TOAST_H / 2.0, ta);
         let h = lerp(collapsed_h, self.panel_h, e);
         let r = lerp(collapsed_r, 27.0, e);
-        let x = (WIN_W - w) / 2.0;
+        let x = (self.win_w() - w) / 2.0;
         // The notch morph slides the body up to the screen edge; the liquid
         // skin follows the same path so it can be notched too.
         let y = PAD_TOP * (1.0 - self.shape_t.clamp(0.0, 1.0));
@@ -3902,7 +3908,7 @@ impl App {
             let wh = full_h * (0.58 + 0.42 * intro);
             let ww = lerp(ww, self.pill_target_w(), reveal);
             let wh = lerp(wh, collapsed_h, reveal);
-            let xw = (WIN_W - ww) / 2.0;
+            let xw = (self.win_w() - ww) / 2.0;
             // Grow from the centre, then settle on the normal pill top.
             let yw = lerp(y + (full_h - wh) * 0.5, y, reveal);
             return (xw, yw, ww, wh, wh / 2.0);
@@ -3918,6 +3924,17 @@ impl App {
         (y + h + SHADOW_MARGIN).max(WIN_H)
     }
 
+    /// Width of the expanded panel, widened by the settings slider.
+    pub fn panel_w(&self) -> f32 {
+        PANEL_W * (self.settings.width.clamp(100, 160) as f32 / 100.0)
+    }
+
+    /// Logical width of the window that centres the island. A wider panel gets
+    /// a wider window so the extra pixels are drawn instead of clipped.
+    pub fn win_w(&self) -> f32 {
+        WIN_W.max(self.panel_w() + 40.0)
+    }
+
     /// Extra width taken by the mixer card sliding out to the right.
     pub fn mixer_extra(&self) -> f32 {
         MIXER_W * self.mixer_t.clamp(0.0, 1.0)
@@ -3925,7 +3942,7 @@ impl App {
 
     /// Window width for `present_size`: the normal island plus the mixer.
     pub fn window_w(&self) -> f32 {
-        WIN_W + self.mixer_extra()
+        self.win_w() + self.mixer_extra()
     }
 
     pub fn mixer_glow_of(&self, target: MixerTarget) -> f32 {
@@ -4333,6 +4350,26 @@ impl App {
         self.save();
     }
 
+    /// Live preview of the panel-width slider. Panel and window widths follow
+    /// `settings.width` immediately, so the island reflows while dragging.
+    fn set_island_width_from_x(&mut self, x: f32) {
+        let Some((_, rect)) = self.hits.iter().find(|(h, _)| *h == Hit::IslandWidth) else {
+            return;
+        };
+        let f = ((x - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0);
+        let pct = (((100.0 + f * 60.0) / 2.0).round() * 2.0) as u32;
+        let pct = pct.clamp(100, 160);
+        if self.settings.width != pct {
+            self.settings.width = pct;
+            self.dirty = true;
+        }
+    }
+
+    fn commit_island_width(&mut self) {
+        self.settings.width = self.settings.width.clamp(100, 160);
+        self.save();
+    }
+
     pub fn on_move(&mut self, x: f32, y: f32) {
         self.mouse_in = true;
         self.pointer = Some((x, y));
@@ -4365,6 +4402,8 @@ impl App {
                 self.set_delay_from_x(pressed, x);
             } else if pressed == Hit::UiScale {
                 self.set_ui_scale_from_x(x);
+            } else if pressed == Hit::IslandWidth {
+                self.set_island_width_from_x(x);
             } else if pressed == Hit::AccentHue {
                 self.set_accent_from_x(x);
             }
@@ -5138,6 +5177,10 @@ impl App {
                 self.set_ui_scale_from_x(x);
                 self.commit_ui_scale();
             }
+            Some(Hit::IslandWidth) => {
+                self.set_island_width_from_x(x);
+                self.commit_island_width();
+            }
             Some(Hit::Quit) => {
                 self.quit = true;
             }
@@ -5355,6 +5398,9 @@ impl App {
         }
         if pressed == Some(Hit::UiScale) {
             self.commit_ui_scale();
+        }
+        if pressed == Some(Hit::IslandWidth) {
+            self.commit_island_width();
         }
         if pressed == Some(Hit::ChatResize) {
             // Remember the new chat height across restarts.

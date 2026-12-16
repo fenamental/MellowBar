@@ -151,6 +151,9 @@ pub struct Settings {
     /// Interface scale in percent (80..=200). Multiplies the system DPI so the
     /// whole island, its text and icons can be made larger on small text.
     pub ui_scale: u32,
+    /// Expanded island width in percent (100..=160). 100 keeps the classic
+    /// 460 px panel; higher values make the island wider without scaling text.
+    pub width: u32,
     /// City shown on the Weather tab; resolved by Open-Meteo on each refresh.
     pub weather_city: String,
     /// GitHub repository (`owner/name`) that publishes builds for the
@@ -214,6 +217,7 @@ impl Default for Settings {
             close_delay_ms: 800,
             eq_gain: 100,
             ui_scale: 130,
+            width: 100,
             weather_city: "Москва".to_string(),
             update_repo: "fenamental/MellowBar".to_string(),
             discord_client_id: String::new(),
@@ -754,6 +758,11 @@ pub fn load_settings() -> Settings {
                     s.ui_scale = pct.clamp(80, 200);
                 }
             }
+            if let Some(v) = line.strip_prefix("width=") {
+                if let Ok(pct) = v.trim().parse::<u32>() {
+                    s.width = pct.clamp(100, 160);
+                }
+            }
             if let Some(v) = line.strip_prefix("weather_city=") {
                 if let Some(city) = persisted_text(v) {
                     s.weather_city = repair_legacy_cyrillic(&city).unwrap_or(city);
@@ -923,7 +932,7 @@ pub fn save_settings(s: &Settings) {
     let discord_token = s.discord_token.replace(['\r', '\n'], " ");
     let discord_refresh = s.discord_refresh.replace(['\r', '\n'], " ");
     let text = format!(
-                "hide_in_games={}\nautostart={}\nhide_for_apps={}\napps={}\nshape={}\nskin={}\ntheme={}\ncolor={}\naccent={:06X}\nopacity={}\nclock={}\nclock_seconds={}\ntime_format={}\nbattery={}\nhide_idle_dots={}\nhidden_tabs={}\ndock_enabled={}\ndock={}\nopen_delay={}\nclose_delay={}\neq_gain={}\nui_scale={}\nweather_city={}\nupdate_repo={}\ndiscord_client_id={}\ndiscord_token={}\ndiscord_refresh={}\ndiscord_expires={}\nai_base={}\nai_key={}\nai_model={}\nai_mode={}\nai_system={}\nai_workspace={}\nai_agent={}\nai_confirm={}\nnickname={}\nwelcome_seen={}\nchat_panel_h={}\nnewyear_snow={}\nnewyear_garland={}\n",
+                "hide_in_games={}\nautostart={}\nhide_for_apps={}\napps={}\nshape={}\nskin={}\ntheme={}\ncolor={}\naccent={:06X}\nopacity={}\nclock={}\nclock_seconds={}\ntime_format={}\nbattery={}\nhide_idle_dots={}\nhidden_tabs={}\ndock_enabled={}\ndock={}\nopen_delay={}\nclose_delay={}\neq_gain={}\nui_scale={}\nwidth={}\nweather_city={}\nupdate_repo={}\ndiscord_client_id={}\ndiscord_token={}\ndiscord_refresh={}\ndiscord_expires={}\nai_base={}\nai_key={}\nai_model={}\nai_mode={}\nai_system={}\nai_workspace={}\nai_agent={}\nai_confirm={}\nnickname={}\nwelcome_seen={}\nchat_panel_h={}\nnewyear_snow={}\nnewyear_garland={}\n",
         if s.hide_in_games { 1 } else { 0 },
         if s.autostart { 1 } else { 0 },
         if s.hide_for_apps { 1 } else { 0 },
@@ -946,6 +955,7 @@ pub fn save_settings(s: &Settings) {
         s.close_delay_ms,
         s.eq_gain,
         s.ui_scale.clamp(80, 200),
+        s.width.clamp(100, 160),
         weather_city,
         update_repo,
         discord_client_id,
