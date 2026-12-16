@@ -1,13 +1,12 @@
 /target
 /snapshots
-/snap_new
-/snap_new2
-/snap_new3
 *.exe
 *.pdb
 *.zip
 *.log
 *.old.exe
+*.new.exe
+settings.ini
 err.txt
 out.txt
 .vscode/
