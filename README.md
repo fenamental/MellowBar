@@ -16,7 +16,7 @@
 
 [![Release](https://img.shields.io/github/v/release/fenamental/WinIsland?style=flat-square&color=F5A623&label=release)](https://github.com/fenamental/WinIsland/releases/latest)
 [![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)](#установка)
-[![Rust](https://img.shields.io/badge/Rust-stable-000000?style=flat-square&logo=rust&logoColor=white)](#сборка)
+[![Rust](https://img.shields.io/badge/Rust-stable-000000?style=flat-square&logo=rust&logoColor=white)](CONTRIBUTING.md)
 [![GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-2F80ED?style=flat-square)](LICENSE)
 [![Telegram](https://img.shields.io/badge/Telegram-@flowslessgo-26A5E4?style=flat-square&logo=telegram&logoColor=white)](https://t.me/flowslessgo)
 
@@ -91,20 +91,6 @@
 обновление 1.1.0» и кнопка **Обновить**: она скачивает новый `WinIsland.exe`,
 подменяет текущий файл и перезапускает остров. Настройки и данные остаются на
 месте.
-
-## Сборка
-
-```bash
-git clone https://github.com/fenamental/WinIsland.git
-cd WinIsland
-cargo build --release
-```
-
-Готовый файл — `target\release\winisland.exe`. Нужен стабильный Rust с
-GNU-тулчейном `x86_64-pc-windows-gnu`.
-
-Как выпустить обновление, как устроен проект и как рендерить снапшоты —
-в [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Лицензия
 
