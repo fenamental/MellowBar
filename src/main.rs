@@ -1475,20 +1475,20 @@ fn snapshots(dir: &str) {
     render(&mut rtall, &mut app, "expanded_discord_error");
 
     let mut live = discord::Snapshot::empty(discord::Mode::Connected, "клиент подключён");
-    live.guild = "Kingpin Lounge".to_string();
-    live.channel = "Design lounge".to_string();
+    live.guild = "Mellow Bar".to_string();
+    live.channel = "Mellow Lounge".to_string();
     live.channel_id = "1".to_string();
     live.guild_id = "2".to_string();
     live.last_channel = "1".to_string();
     live.joined = true;
-    live.account = "FENYA".to_string();
-    live.account_username = "frayyyzv".to_string();
+    live.account = "MELLOW".to_string();
+    live.account_username = "mellow".to_string();
     live.can_video = true;
     live.can_screenshare = true;
     live.users = vec![
         discord::User {
-            name: "Kingpindev".to_string(),
-            username: "frayyyzv".to_string(),
+            name: "Эндервась".to_string(),
+            username: "endervas".to_string(),
             muted: false,
             speaking: true,
             color: 0x57F287,
@@ -1496,8 +1496,8 @@ fn snapshots(dir: &str) {
             avatar: String::new(),
         },
         discord::User {
-            name: "Lalune".to_string(),
-            username: "lalune".to_string(),
+            name: "Незервась".to_string(),
+            username: "nethervas".to_string(),
             muted: true,
             speaking: false,
             color: 0xEB459E,
@@ -1505,8 +1505,8 @@ fn snapshots(dir: &str) {
             avatar: String::new(),
         },
         discord::User {
-            name: "Demirkan".to_string(),
-            username: "network.xyz".to_string(),
+            name: "Крипервась".to_string(),
+            username: "creeper".to_string(),
             muted: false,
             speaking: false,
             color: 0x5865F2,
@@ -1514,8 +1514,8 @@ fn snapshots(dir: &str) {
             avatar: String::new(),
         },
         discord::User {
-            name: "Elswirr".to_string(),
-            username: "elswirr".to_string(),
+            name: "Алмазвась".to_string(),
+            username: "diamondvas".to_string(),
             muted: false,
             speaking: false,
             color: 0xFEE75C,

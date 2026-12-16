@@ -1902,8 +1902,8 @@ fn discord_logo(r: &mut Renderer, light: bool, cx: f32, cy: f32, height: f32, op
 /// Handles that get the crew badge next to their name.
 fn discord_tag(username: &str) -> Option<&'static str> {
     match username.trim_start_matches('@').to_ascii_lowercase().as_str() {
-        "frayyyzv" => Some("АЙДА"),
-        "network.xyz" => Some("777"),
+        "endervas" => Some("АЙДА"),
+        "creeper" => Some("777"),
         _ => None,
     }
 }
