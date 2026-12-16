@@ -1342,8 +1342,8 @@ impl App {
     pub fn mock(&mut self) {
         self.snap = Snapshot {
             has: true,
-            title: "АБУЗИМ НОВЫЙ PVE ИВЕНТ...".to_string(),
-            artist: "KloS".to_string(),
+            title: "Neon Skyline".to_string(),
+            artist: "Lumen".to_string(),
             playing: true,
             pos: 202.0,
             reported: 202.0,
