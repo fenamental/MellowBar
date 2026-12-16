@@ -7,7 +7,7 @@
 **Dynamic Island для Windows.** Музыка, погода, файлы, буфер обмена и ИИ —
 в одной пилюле сверху экрана, без лишних окон.
 
-[![Скачать WinIsland.exe](https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C-WinIsland.exe-F5A623?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/fenamental/WinIsland/releases/latest)
+[![Скачать WinIsland.exe](https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20WinIsland.exe-F5A623?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/fenamental/WinIsland/releases/latest)
 
 [**Скачать**](https://github.com/fenamental/WinIsland/releases/latest) &nbsp;·&nbsp;
 [Скриншоты](#скриншоты) &nbsp;·&nbsp;
