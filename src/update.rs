@@ -5,7 +5,7 @@
 //! shows an update card with a single button. Updating downloads the release
 //! `.exe`, swaps it with the running one (Windows lets you rename a live
 //! image) and restarts the app from a tiny copy of itself so the single
-//! instance mutex is free again. User data in `%APPDATA%\WinIsland` is kept.
+//! instance mutex is free again. User data in `%APPDATA%\MellowBar` is kept.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -172,7 +172,7 @@ fn parse_response(text: &str, repo: &str) -> Result<Event, String> {
             if !name.to_ascii_lowercase().ends_with(".exe") {
                 continue;
             }
-            let preferred = name.to_ascii_lowercase().contains("winisland");
+            let preferred = name.to_ascii_lowercase().contains("mellowbar");
             if exe.is_none() || preferred {
                 exe = Some((name.to_string(), url.to_string()));
             }
@@ -207,7 +207,7 @@ pub fn install(release: &Release) -> Result<(), String> {
     let pid = std::process::id();
     // A copy of the old build is used as the restart helper: it only waits for
     // this process to disappear and launches the updated exe afterwards.
-    let helper = std::env::temp_dir().join(format!("winisland_update_{pid}.exe"));
+    let helper = std::env::temp_dir().join(format!("mellowbar_update_{pid}.exe"));
     let helper = unique_exe_path(&helper);
     fs::copy(&current, &helper).map_err(|e| format!("Не смог подготовить обновление: {e}"))?;
 
@@ -221,7 +221,7 @@ pub fn install(release: &Release) -> Result<(), String> {
     // A release asset is a Windows binary; anything else is a broken download.
     if bytes.len() < 128 * 1024 || bytes.get(..2) != Some(b"MZ") {
         let _ = fs::remove_file(&helper);
-        return Err("Скачанный файл не похож на WinIsland.exe".to_string());
+        return Err("Скачанный файл не похож на MellowBar.exe".to_string());
     }
 
     let staging = current.with_extension("new.exe");
@@ -266,7 +266,7 @@ fn unique_exe_path(path: &Path) -> PathBuf {
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "winisland_update".to_string());
+        .unwrap_or_else(|| "mellowbar_update".to_string());
     let dir = path.parent().unwrap_or(Path::new("."));
     dir.join(format!("{stem}_{}.exe", std::process::id()))
 }
@@ -304,7 +304,7 @@ pub fn cleanup() {
     if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("winisland_update_") && name.ends_with(".exe") {
+            if name.starts_with("mellowbar_update_") && name.ends_with(".exe") {
                 // Fails while a helper is still running; it will clean up next
                 // time this app starts.
                 let _ = fs::remove_file(entry.path());
@@ -333,8 +333,8 @@ mod tests {
             "tag_name": "v1.1.0",
             "html_url": "https://github.com/a/b/releases/tag/v1.1.0",
             "assets": [
-                {"name": "WinIsland-1.1.0-win64.zip", "browser_download_url": "https://x/a.zip"},
-                {"name": "WinIsland.exe", "browser_download_url": "https://x/a.exe"}
+                {"name": "MellowBar-1.1.0-win64.zip", "browser_download_url": "https://x/a.zip"},
+                {"name": "MellowBar.exe", "browser_download_url": "https://x/a.exe"}
             ]
         }"#;
         match parse_response(body, "a/b").unwrap() {

@@ -59,7 +59,7 @@ pub fn call_summary(name: &str, args: &Value) -> String {
 /// System prompt additions that explain the tools and the sandbox.
 pub fn agent_system_prompt(base: &str, workspace: &PathBuf) -> String {
     let extra = format!(
-        "\n\nТы — агент внутри WinIsland на компьютере пользователя.\n\
+        "\n\nТы — агент внутри MellowBar на компьютере пользователя.\n\
          Рабочая папка: {}\n\
          Ты умеешь читать и править файлы, искать по проекту и запускать команды \
          через инструменты. Правила:\n\

@@ -446,7 +446,7 @@ unsafe fn add_tray(hwnd: HWND, icon: HICON) {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = icon;
-    let tip: Vec<u16> = "WinIsland".encode_utf16().collect();
+    let tip: Vec<u16> = "MellowBar".encode_utf16().collect();
     for (i, c) in tip.iter().take(127).enumerate() {
         nid.szTip[i] = *c;
     }
@@ -592,9 +592,9 @@ fn main() {
 
     unsafe {
         // single instance
-        let _mutex = CreateMutexW(None, true, w!("Local\\WinIsland_v1"));
+        let _mutex = CreateMutexW(None, true, w!("Local\\MellowBar_v1"));
         if windows::Win32::Foundation::GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
-            if let Ok(hwnd) = FindWindowW(w!("WinIslandWindow"), PCWSTR::null()) {
+            if let Ok(hwnd) = FindWindowW(w!("MellowBarWindow"), PCWSTR::null()) {
                 let _ = PostMessageW(hwnd, WM_REPLAY_WELCOME, WPARAM(0), LPARAM(0));
             }
             return;
@@ -613,7 +613,7 @@ fn main() {
 
         let hmodule = GetModuleHandleW(None).unwrap();
         let hinstance = HINSTANCE(hmodule.0);
-        let class_name = w!("WinIslandWindow");
+        let class_name = w!("MellowBarWindow");
         // One icon for the window class and the notification area. The
         // procedural capsule keeps the tray looking like the island instead of
         // the generic Windows application icon.
@@ -637,7 +637,7 @@ fn main() {
         let hwnd = match CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class_name,
-            w!("WinIsland"),
+            w!("MellowBar"),
             WS_POPUP,
             win_x,
             win_y,
@@ -1354,7 +1354,7 @@ fn snapshots(dir: &str) {
         ),
     ];
     // A screenshot entry in the middle of the list proves thumbnails render.
-    let snap_files = std::env::temp_dir().join("winisland_snaps");
+    let snap_files = std::env::temp_dir().join("mellowbar_snaps");
     let _ = std::fs::create_dir_all(&snap_files);
     let shot = snap_files.join("shot-demo.bmp");
     let _ = std::fs::write(&shot, solid_bmp(0x3B82F6));
@@ -1733,9 +1733,9 @@ fn snapshots(dir: &str) {
     app.update_state = update::State::Available(update::Release {
         tag: "v1.1.0".to_string(),
         version: "1.1.0".to_string(),
-        page: "https://github.com/fenamental/WinIsland/releases/tag/v1.1.0".to_string(),
-        exe_url: Some("https://github.com/fenamental/WinIsland/releases/download/v1.1.0/WinIsland.exe".to_string()),
-        exe_name: "WinIsland.exe".to_string(),
+        page: "https://github.com/fenamental/MellowBar/releases/tag/v1.1.0".to_string(),
+        exe_url: Some("https://github.com/fenamental/MellowBar/releases/download/v1.1.0/MellowBar.exe".to_string()),
+        exe_name: "MellowBar.exe".to_string(),
     });
     app.settings_scroll = 0.0;
     render(&mut rtall, &mut app, "expanded_settings_update");

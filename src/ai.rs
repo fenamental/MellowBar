@@ -390,7 +390,7 @@ fn post(
     key: &str,
     body: &[u8],
 ) -> Result<(u32, String), String> {
-    let agent = wide("WinIsland/1.0");
+    let agent = wide("MellowBar/1.0");
     let host_w = wide(host);
     let path_w = wide(path);
     let verb_w = wide("POST");
@@ -515,7 +515,7 @@ pub fn get_bytes(url: &str, max: usize) -> Result<Vec<u8>, String> {
 
 fn http_get(url: &str, max: usize) -> Result<Vec<u8>, String> {
     let (host, port, path, secure) = split_url(url)?;
-    let agent = wide("WinIsland/1.0");
+    let agent = wide("MellowBar/1.0");
     let host_w = wide(&host);
     let path_w = wide(&path);
     let verb_w = wide("GET");

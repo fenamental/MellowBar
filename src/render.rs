@@ -1509,7 +1509,7 @@ pub fn log(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(std::env::temp_dir().join("winisland.log"))
+        .open(std::env::temp_dir().join("mellowbar.log"))
     {
         let _ = writeln!(f, "{}", msg);
     }

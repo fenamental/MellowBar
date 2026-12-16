@@ -1,20 +1,20 @@
 <div align="center">
 
-<img src="docs/preview.png" width="400" alt="WinIsland">
+<img src="docs/preview.png" width="400" alt="MellowBar">
 
-# WinIsland
+# MellowBar
 
 **Dynamic Island для Windows.** Музыка, погода, файлы, буфер обмена и ИИ —
 в одной пилюле сверху экрана, без лишних окон.
 
-[![Скачать WinIsland.exe](https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20WinIsland.exe-F5A623?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/fenamental/WinIsland/releases/latest)
+[![Скачать MellowBar.exe](https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C%20MellowBar.exe-F5A623?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/fenamental/MellowBar/releases/latest)
 
-[**Скачать**](https://github.com/fenamental/WinIsland/releases/latest) &nbsp;·&nbsp;
+[**Скачать**](https://github.com/fenamental/MellowBar/releases/latest) &nbsp;·&nbsp;
 [Скриншоты](#скриншоты) &nbsp;·&nbsp;
 [Установка](#установка) &nbsp;·&nbsp;
 [Telegram](https://t.me/flowslessgo)
 
-[![Release](https://img.shields.io/github/v/release/fenamental/WinIsland?style=flat-square&color=F5A623&label=release)](https://github.com/fenamental/WinIsland/releases/latest)
+[![Release](https://img.shields.io/github/v/release/fenamental/MellowBar?style=flat-square&color=F5A623&label=release)](https://github.com/fenamental/MellowBar/releases/latest)
 [![Windows 10/11 x64](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)](#установка)
 [![Rust](https://img.shields.io/badge/Rust-stable-000000?style=flat-square&logo=rust&logoColor=white)](CONTRIBUTING.md)
 [![GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-2F80ED?style=flat-square)](LICENSE)
@@ -72,23 +72,23 @@
 
 ## Установка
 
-1. Скачайте [`WinIsland.exe`](https://github.com/fenamental/WinIsland/releases/latest) из **Releases**.
+1. Скачайте [`MellowBar.exe`](https://github.com/fenamental/MellowBar/releases/latest) из **Releases**.
 2. Положите в любую папку и запустите — установщик не нужен.
 3. Наведите курсор на пилюлю сверху экрана: она раскроется, а уход курсора свернёт её обратно.
 
 Левый клик по иконке в трее скрывает и показывает остров, правый — меню с выходом.
 
 > [!NOTE]
-> Нужна Windows 10/11 x64. Настройки, диалоги и картинки буфера лежат в `%APPDATA%\WinIsland\`.
+> Нужна Windows 10/11 x64. Настройки, диалоги и картинки буфера лежат в `%APPDATA%\MellowBar\`.
 
 > [!WARNING]
 > Ключ API и токен Discord хранятся в `settings.ini` открытым текстом. Не выкладывайте этот файл.
 
 ## Автообновление
 
-Остров проверяет [релизы](https://github.com/fenamental/WinIsland/releases) при
+Остров проверяет [релизы](https://github.com/fenamental/MellowBar/releases) при
 запуске и каждые 6 часов. Когда выходит новая версия, появляется «Вышло
-обновление 1.1.0» и кнопка **Обновить**: она скачивает новый `WinIsland.exe`,
+обновление 1.1.0» и кнопка **Обновить**: она скачивает новый `MellowBar.exe`,
 подменяет текущий файл и перезапускает остров. Настройки и данные остаются на
 месте.
 

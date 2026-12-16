@@ -215,7 +215,7 @@ impl Default for Settings {
             eq_gain: 100,
             ui_scale: 130,
             weather_city: "Москва".to_string(),
-            update_repo: "fenamental/WinIsland".to_string(),
+            update_repo: "fenamental/MellowBar".to_string(),
             discord_client_id: String::new(),
             discord_token: String::new(),
             discord_refresh: String::new(),
@@ -224,7 +224,7 @@ impl Default for Settings {
             ai_key: String::new(),
             ai_model: "gpt-4o-mini".to_string(),
             ai_mode: AiMode::ChatCompletions,
-            ai_system: "Ты — полезный ассистент внутри WinIsland. Отвечай кратко, по делу и на русском языке.".to_string(),
+            ai_system: "Ты — полезный ассистент внутри MellowBar. Отвечай кратко, по делу и на русском языке.".to_string(),
             ai_workspace: String::new(),
             ai_agent: true,
             ai_confirm: true,
@@ -302,7 +302,7 @@ pub fn format_clock(hour: u32, minute: u32, second: u32, seconds: bool, twelve: 
 
 fn config_path() -> std::path::PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-    std::path::PathBuf::from(base).join("WinIsland").join("settings.ini")
+    std::path::PathBuf::from(base).join("MellowBar").join("settings.ini")
 }
 
 fn data_dir() -> std::path::PathBuf {
@@ -337,7 +337,7 @@ pub fn save_clipboard_history(items: &[(String, u64)]) {
     }
 }
 
-/// One note stored as a plain UTF-8 file under `%APPDATA%\WinIsland\notes`.
+/// One note stored as a plain UTF-8 file under `%APPDATA%\MellowBar\notes`.
 #[derive(Clone, Debug)]
 pub struct Note {
     pub id: u64,
@@ -974,7 +974,7 @@ pub fn autostart_enabled() -> bool {
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     hkcu.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
-        .and_then(|k| k.get_value::<String, _>("WinIsland"))
+        .and_then(|k| k.get_value::<String, _>("MellowBar"))
         .is_ok()
 }
 
@@ -985,10 +985,10 @@ pub fn set_autostart(enabled: bool) {
     if let Ok(key) = hkcu.open_subkey_with_flags("Software\\Microsoft\\Windows\\CurrentVersion\\Run", KEY_SET_VALUE) {
         if enabled {
             if let Ok(exe) = std::env::current_exe() {
-                let _ = key.set_value("WinIsland", &format!("\"{}\"", exe.display()));
+                let _ = key.set_value("MellowBar", &format!("\"{}\"", exe.display()));
             }
         } else {
-            let _ = key.delete_value("WinIsland");
+            let _ = key.delete_value("MellowBar");
         }
     }
 }
@@ -1069,7 +1069,7 @@ fn mic_session_pid() -> Option<Option<u32>> {
                     if pid > 4 {
                         // Our own diagnostic/audio helpers are not the app the
                         // user is interested in.
-                        if process_name(pid).as_deref() != Some("winisland.exe") {
+                        if process_name(pid).as_deref() != Some("mellowbar.exe") {
                             return Some(Some(pid));
                         }
                     }
@@ -1985,7 +1985,7 @@ pub fn foreground_stream_pid() -> Option<u32> {
             | Some("startmenuexperiencehost.exe")
             | Some("shellexperiencehost.exe")
             | Some("textinputhost.exe")
-            | Some("winisland.exe") => None,
+            | Some("mellowbar.exe") => None,
             Some(_) => Some(pid),
             None => None,
         }
@@ -2768,7 +2768,7 @@ fn save_dib_as_bmp(dib: &[u8]) -> Option<(String, u32, u32)> {
     Some((path.to_string_lossy().to_string(), width, height))
 }
 
-/// Copy a bitmap from the clipboard to `%APPDATA%\WinIsland\clip_images`.
+/// Copy a bitmap from the clipboard to `%APPDATA%\MellowBar\clip_images`.
 pub fn save_clipboard_image(hwnd: HWND) -> Option<(String, u32, u32)> {
     unsafe {
         if OpenClipboard(hwnd).is_err() {
@@ -2837,7 +2837,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if pid != 0 {
         if let Some(name) = process_name(pid) {
             const SKIP: &[&str] = &[
-                "winisland.exe",
+                "mellowbar.exe",
                 "explorer.exe",
                 "applicationframehost.exe",
                 "searchhost.exe",
@@ -3290,7 +3290,7 @@ pub fn play_notification_sound() {
     static WIDE: OnceLock<Vec<u16>> = OnceLock::new();
     play_generated(
         &std::env::temp_dir()
-            .join("WinIsland")
+            .join("MellowBar")
             .join("timer_chime.wav"),
         chime_wav,
         &WIDE,
@@ -3303,7 +3303,7 @@ pub fn play_ai_done_sound() {
     static WIDE: OnceLock<Vec<u16>> = OnceLock::new();
     play_generated(
         &std::env::temp_dir()
-            .join("WinIsland")
+            .join("MellowBar")
             .join("ai_done.wav"),
         ai_done_wav,
         &WIDE,
@@ -3474,7 +3474,7 @@ mod tests {
         use windows::Win32::System::Ole::CF_HDROP;
         use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
-        let file = std::env::temp_dir().join("winisland_clip_test.txt");
+        let file = std::env::temp_dir().join("mellowbar_clip_test.txt");
         std::fs::write(&file, b"island").unwrap();
         let path = file.to_string_lossy().to_string();
 

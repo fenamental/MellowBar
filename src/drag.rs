@@ -224,7 +224,7 @@ mod tests {
     fn shell_data_object_offers_cf_hdrop() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let file = std::env::temp_dir().join("winisland_drag_test.txt");
+            let file = std::env::temp_dir().join("mellowbar_drag_test.txt");
             std::fs::write(&file, b"island").unwrap();
             let path = file.to_string_lossy().to_string();
             let data = file_data_object(&path).unwrap();

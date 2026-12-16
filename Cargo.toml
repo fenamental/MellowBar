@@ -1,8 +1,8 @@
-﻿[package]
-name = "winisland"
+[package]
+name = "mellowbar"
 version = "1.0.0"
 edition = "2021"
-description = "WinIsland - Dynamic Island for Windows"
+description = "MellowBar - Dynamic Island for Windows"
 license = "GPL-3.0-only"
 
 [profile.release]

@@ -1714,7 +1714,7 @@ impl App {
         self.agent_chat_id = 0;
     }
 
-    /// Write the current conversation to `%APPDATA%\WinIsland\chats`.
+    /// Write the current conversation to `%APPDATA%\MellowBar\chats`.
     pub fn persist_chat(&mut self) {
         if self.chat.is_empty() {
             return;
@@ -5224,7 +5224,7 @@ impl App {
         );
     }
 
-    /// Write the current list to `%APPDATA%\WinIsland\clipboard.json`.
+    /// Write the current list to `%APPDATA%\MellowBar\clipboard.json`.
     fn persist_clipboard(&self) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

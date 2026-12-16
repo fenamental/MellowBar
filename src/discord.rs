@@ -307,7 +307,7 @@ fn patch(shared: &Arc<Mutex<Snapshot>>, f: impl FnOnce(&mut Snapshot)) {
 fn dlog_path() -> std::path::PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_default();
     std::path::PathBuf::from(base)
-        .join("WinIsland")
+        .join("MellowBar")
         .join("discord.log")
 }
 
@@ -2004,7 +2004,7 @@ impl Drop for WinHandle {
 }
 
 fn post_form(path: &str, body: &str) -> Result<(u32, String), String> {
-    let agent = wide("WinIsland/1.0");
+    let agent = wide("MellowBar/1.0");
     let host = wide("discord.com");
     let path_w = wide(path);
     let verb = wide("POST");
