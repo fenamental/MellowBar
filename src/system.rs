@@ -64,11 +64,13 @@ pub enum IslandShape {
 }
 
 /// Overall look of the island. `Liquid` keeps the same content but deforms the
-/// whole body with a springy jelly simulation.
+/// whole body with a springy jelly simulation; `Glass` keeps the solid shape
+/// and paints a liquid-glass material that samples the desktop behind it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IslandSkin {
     Static,
     Liquid,
+    Glass,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -667,6 +669,7 @@ pub fn load_settings() -> Settings {
             if let Some(v) = line.strip_prefix("skin=") {
                 s.skin = match v.trim() {
                     "liquid" => IslandSkin::Liquid,
+                    "glass" => IslandSkin::Glass,
                     _ => IslandSkin::Static,
                 };
             }
@@ -888,6 +891,7 @@ pub fn save_settings(s: &Settings) {
     let skin = match s.skin {
         IslandSkin::Static => "static",
         IslandSkin::Liquid => "liquid",
+        IslandSkin::Glass => "glass",
     };
     let theme = match s.theme {
         IslandTheme::Dark => "dark",

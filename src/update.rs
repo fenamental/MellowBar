@@ -317,29 +317,44 @@ pub fn cleanup() {
 mod tests {
     use super::*;
 
+    /// One patch above the running build, so the tests never go stale when the
+    /// version is bumped for a release.
+    fn next_version() -> String {
+        let (major, minor, patch) = parse_version(VERSION).expect("valid crate version");
+        format!("{major}.{minor}.{}", patch + 1)
+    }
+
     #[test]
     fn versions_compare_numerically() {
-        assert!(is_newer("1.0.1"));
-        assert!(is_newer("1.1"));
-        assert!(is_newer("v2.0.0"));
-        assert!(!is_newer("1.0"));
+        let (major, minor, patch) = parse_version(VERSION).unwrap();
+        let newer = next_version();
+        assert!(is_newer(&newer));
+        assert!(is_newer(&format!("v{newer}")));
+        assert!(is_newer(&format!("{}.0.0", major + 1)));
         assert!(!is_newer(VERSION));
-        assert!(!is_newer("0.9.9"));
+        assert!(!is_newer("0.0.1"));
+        // Missing components count as zero.
+        assert_eq!(parse_version("1.1"), parse_version("1.1.0"));
+        assert_eq!(parse_version("2"), Some((2, 0, 0)));
+        // A pre-release of the same number is not newer than the release.
+        assert!(!is_newer(&format!("{major}.{minor}.{patch}-beta")));
     }
 
     #[test]
     fn release_json_picks_exe_asset() {
+        let v = next_version();
         let body = r#"{
-            "tag_name": "v1.1.0",
-            "html_url": "https://github.com/a/b/releases/tag/v1.1.0",
+            "tag_name": "v__V__",
+            "html_url": "https://github.com/a/b/releases/tag/v__V__",
             "assets": [
-                {"name": "MellowBar-1.1.0-win64.zip", "browser_download_url": "https://x/a.zip"},
+                {"name": "MellowBar-__V__-win64.zip", "browser_download_url": "https://x/a.zip"},
                 {"name": "MellowBar.exe", "browser_download_url": "https://x/a.exe"}
             ]
-        }"#;
-        match parse_response(body, "a/b").unwrap() {
+        }"#
+        .replace("__V__", &v);
+        match parse_response(&body, "a/b").unwrap() {
             Event::Found(release) => {
-                assert_eq!(release.version, "1.1.0");
+                assert_eq!(release.version, v);
                 assert_eq!(release.exe_url.as_deref(), Some("https://x/a.exe"));
             }
             _ => panic!("expected a new release"),

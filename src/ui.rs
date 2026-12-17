@@ -130,6 +130,21 @@ fn palette(app: &App) -> Pal {
     }
 }
 
+/// Tint of the liquid-glass material: the panel colour, veiled more strongly
+/// as the opacity slider goes up, so 40 % is nearly clear glass and 100 % is a
+/// smoked pane that still keeps the text readable.
+pub fn glass_tint(app: &App) -> Color {
+    let p = palette(app);
+    let op = app.settings.opacity.clamp(40, 100) as f32 / 100.0;
+    let t = ((op - 0.4) / 0.6).clamp(0.0, 1.0);
+    let a = if p.light {
+        0.30 + 0.30 * t
+    } else {
+        0.08 + 0.22 * t
+    };
+    p.panel.mul_a(a.clamp(0.0, 0.72))
+}
+
 /// Refresh the target equalizer colour from the cover art. The actual colour
 /// is eased toward this target in `App::tick`, so switching tracks fades
 /// smoothly instead of snapping.
@@ -806,6 +821,16 @@ fn toast_width(r: &mut Renderer, app: &App) -> f32 {
     (14.0 + icon + gap + text + right + 6.0).clamp(TOAST_MIN_W, TOAST_MAX_W)
 }
 
+/// Opacity of the island body during the greeting. The text and the glass use
+/// the same curve so the material does not pop in before the copy.
+pub fn appear_alpha(app: &App) -> f32 {
+    if app.welcome_active {
+        ease_out_cubic((app.welcome_t / 0.70).clamp(0.0, 1.0))
+    } else {
+        1.0
+    }
+}
+
 pub fn draw(r: &mut Renderer, app: &mut App) {
     app.hits.clear();
     app.mixer_sliders.clear();
@@ -829,11 +854,7 @@ pub fn draw(r: &mut Renderer, app: &mut App) {
 
     // The greeting is the very first thing the app shows, so the whole island
     // fades in from fully transparent instead of popping onto the desktop.
-    let appear = if app.welcome_active {
-        ease_out_cubic((app.welcome_t / 0.70).clamp(0.0, 1.0))
-    } else {
-        1.0
-    };
+    let appear = appear_alpha(app);
 
     // soft shadow (widens together with the mixer card)
     let mix_ext = app.mixer_extra() * app.t.clamp(0.0, 1.0);
@@ -860,11 +881,15 @@ pub fn draw(r: &mut Renderer, app: &mut App) {
     // the interface remains readable at any opacity.
     let opacity = app.settings.opacity.clamp(40, 100) as f32 / 100.0;
     let solid_a = appear * opacity;
+    // Liquid glass: the renderer holds a live, pre-composed material that
+    // covers the body and the mixer card in one piece.
+    let glass_on = app.settings.skin == IslandSkin::Glass;
+    let glass_drawn = glass_on && body.is_none() && r.draw_glass(px, py, pw + mix_ext, ph);
     if let Some(g) = &body {
         r.fill_path(g, p.panel.mul_a(solid_a));
         // Wet-looking rim light around the jelly.
         r.stroke_path(g, 1.0, p.ov(0.055).mul_a(solid_a));
-    } else {
+    } else if !glass_drawn {
         r.fill_rrect_corners(px, py, pw, ph, top_r, top_r, rad, rad, p.panel.mul_a(solid_a));
     }
 
@@ -872,7 +897,7 @@ pub fn draw(r: &mut Renderer, app: &mut App) {
     // opening a separate window. The overlay is the same colour, so the
     // player keeps its rounded left edge and the join is invisible.
     let mixer_ext = app.mixer_extra() * app.t.clamp(0.0, 1.0);
-    if mixer_ext > 0.5 {
+    if mixer_ext > 0.5 && !glass_drawn {
         r.fill_rrect_corners(
             px + pw - 30.0,
             py,
@@ -8294,6 +8319,11 @@ fn settings_view(r: &mut Renderer, app: &mut App, px: f32, py: f32, pw: f32, ph:
                 app.settings.skin == IslandSkin::Liquid,
                 Hit::SetSkin(IslandSkin::Liquid),
             ),
+            (
+                "Стекло",
+                app.settings.skin == IslandSkin::Glass,
+                Hit::SetSkin(IslandSkin::Glass),
+            ),
         ],
         a,
         interactive,
@@ -8305,6 +8335,9 @@ fn settings_view(r: &mut Renderer, app: &mut App, px: f32, py: f32, pw: f32, ph:
         IslandSkin::Static => "Плотный фон выбранного цвета: спокойный и предсказуемый.",
         IslandSkin::Liquid => {
             "Жидкий остров ведёт себя как желе: дрожит от музыки и тянется за курсором."
+        }
+        IslandSkin::Glass => {
+            "Стекло преломляет стол за островом. На скриншотах острова не будет."
         }
     };
     r.text_wrap(

@@ -259,6 +259,23 @@ pub struct Renderer {
     /// Size of the frame currently on screen, in device pixels.
     cur_w: u32,
     cur_h: u32,
+    /// Liquid-glass material for the current panel geometry, in device pixels.
+    glass: Option<ID2D1Bitmap>,
+    glass_dims: (u32, u32),
+    /// Desktop copy used to build the glass. Grown on demand, never shrunk.
+    cap: Option<DesktopCapture>,
+}
+
+/// Off-screen copy of the desktop, kept between frames so the glass refresh
+/// does not allocate a DIB every time.
+#[allow(dead_code)]
+struct DesktopCapture {
+    hdc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u8,
+    w: i32,
+    h: i32,
 }
 
 impl Renderer {
@@ -362,6 +379,9 @@ impl Renderer {
                 grads: HashMap::new(),
                 cur_w: 0,
                 cur_h: 0,
+                glass: None,
+                glass_dims: (0, 0),
+                cap: None,
             };
             r.brush.SetColor(&Color::WHITE.d2d());
             Ok(r)
@@ -370,6 +390,159 @@ impl Renderer {
 
     pub fn hdc(&self) -> HDC {
         self.hdc
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Copy the desktop rectangle `w × h` at (`x`, `y`) squeezed into a
+    /// `dw × dh` buffer. The glass is blurred anyway, so a smaller copy keeps
+    /// the cost low without a visible difference.
+    pub fn capture_scaled(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        dw: u32,
+        dh: u32,
+    ) -> Option<(&[u8], usize)> {
+        if w == 0 || h == 0 || dw == 0 || dh == 0 {
+            return None;
+        }
+        unsafe {
+            let grow = match &self.cap {
+                Some(c) => dw as i32 > c.w || dh as i32 > c.h,
+                None => true,
+            };
+            if grow {
+                self.cap = None;
+                let aw = ((dw as i32 + 127) / 128) * 128;
+                let ah = ((dh as i32 + 127) / 128) * 128;
+                let screen = GetDC(None);
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: aw,
+                        biHeight: -ah,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        biSizeImage: 0,
+                        biXPelsPerMeter: 0,
+                        biYPelsPerMeter: 0,
+                        biClrUsed: 0,
+                        biClrImportant: 0,
+                    },
+                    bmiColors: [RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
+                };
+                let mut bits: *mut c_void = null::<c_void>() as *mut c_void;
+                let bmp = match CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        ReleaseDC(None, screen);
+                        log("glass: capture DIB failed");
+                        return None;
+                    }
+                };
+                let hdc = CreateCompatibleDC(screen);
+                let old = SelectObject(hdc, bmp);
+                ReleaseDC(None, screen);
+                self.cap = Some(DesktopCapture {
+                    hdc,
+                    bmp,
+                    old,
+                    bits: bits as *mut u8,
+                    w: aw,
+                    h: ah,
+                });
+            }
+            let cap = self.cap.as_ref()?;
+            let screen = GetDC(None);
+            let ok = if w == dw && h == dh {
+                BitBlt(cap.hdc, 0, 0, dw as i32, dh as i32, screen, x, y, SRCCOPY).is_ok()
+            } else {
+                SetStretchBltMode(cap.hdc, HALFTONE);
+                let _ = SetBrushOrgEx(cap.hdc, 0, 0, None);
+                StretchBlt(
+                    cap.hdc,
+                    0,
+                    0,
+                    dw as i32,
+                    dh as i32,
+                    screen,
+                    x,
+                    y,
+                    w as i32,
+                    h as i32,
+                    SRCCOPY,
+                )
+                .as_bool()
+            };
+            ReleaseDC(None, screen);
+            if !ok {
+                return None;
+            }
+            let stride = cap.w as usize * 4;
+            let len = cap.h as usize * stride;
+            Some((std::slice::from_raw_parts(cap.bits, len), stride))
+        }
+    }
+
+    /// Upload the composed glass pixels (premultiplied BGRA) as the material
+    /// used by `draw_glass`.
+    pub fn set_glass(&mut self, rgba: &[u8], w: u32, h: u32) {
+        if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
+            return;
+        }
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let size = D2D_SIZE_U { width: w, height: h };
+            match self
+                .rt
+                .CreateBitmap(size, Some(rgba.as_ptr() as *const c_void), w * 4, &props as *const _)
+            {
+                Ok(bmp) => {
+                    self.glass = Some(bmp);
+                    self.glass_dims = (w, h);
+                }
+                Err(e) => log(&format!("glass: bitmap failed {:?}", e)),
+            }
+        }
+    }
+
+    /// Draw the glass material at a logical rect. Returns false when no frame
+    /// has been composed yet, so the caller can fall back to a solid fill.
+    pub fn draw_glass(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.glass_dims.0 == 0 || w <= 0.0 || h <= 0.0 {
+            return false;
+        }
+        let Some(bmp) = self.glass.clone() else { return false };
+        unsafe {
+            let dst = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+            let _ = self.rt.DrawBitmap(
+                &bmp,
+                Some(&dst),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+        true
+    }
+
+    /// Drop the composed material, e.g. when the skin changes.
+    pub fn clear_glass(&mut self) {
+        self.glass = None;
+        self.glass_dims = (0, 0);
     }
 
     /// Present the top `logical_w × logical_h` pixels of the frame and resize
