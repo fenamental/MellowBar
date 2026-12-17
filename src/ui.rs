@@ -130,21 +130,6 @@ fn palette(app: &App) -> Pal {
     }
 }
 
-/// Tint of the liquid-glass material: the panel colour, veiled more strongly
-/// as the opacity slider goes up, so 40 % is nearly clear glass and 100 % is a
-/// smoked pane that still keeps the text readable.
-pub fn glass_tint(app: &App) -> Color {
-    let p = palette(app);
-    let op = app.settings.opacity.clamp(40, 100) as f32 / 100.0;
-    let t = ((op - 0.4) / 0.6).clamp(0.0, 1.0);
-    let a = if p.light {
-        0.30 + 0.30 * t
-    } else {
-        0.08 + 0.22 * t
-    };
-    p.panel.mul_a(a.clamp(0.0, 0.72))
-}
-
 /// Refresh the target equalizer colour from the cover art. The actual colour
 /// is eased toward this target in `App::tick`, so switching tracks fades
 /// smoothly instead of snapping.
@@ -821,7 +806,7 @@ fn toast_width(r: &mut Renderer, app: &App) -> f32 {
     (14.0 + icon + gap + text + right + 6.0).clamp(TOAST_MIN_W, TOAST_MAX_W)
 }
 
-/// Opacity of the island body during the greeting. The text and the glass use
+/// Opacity of the island body during the greeting. The text and the panel use
 /// the same curve so the material does not pop in before the copy.
 pub fn appear_alpha(app: &App) -> f32 {
     if app.welcome_active {
@@ -881,35 +866,56 @@ pub fn draw(r: &mut Renderer, app: &mut App) {
     // the interface remains readable at any opacity.
     let opacity = app.settings.opacity.clamp(40, 100) as f32 / 100.0;
     let solid_a = appear * opacity;
-    // Liquid glass: the renderer holds a live, pre-composed material that
-    // covers the body and the mixer card in one piece.
-    let glass_on = app.settings.skin == IslandSkin::Glass;
-    let glass_drawn = glass_on && body.is_none() && r.draw_glass(px, py, pw + mix_ext, ph);
+    let mix_ext = app.mixer_extra() * app.t.clamp(0.0, 1.0);
+    // Translucency: the renderer holds a blurred copy of the desktop under the
+    // panel. It goes down first, then the panel colour is filled on top with
+    // the opacity slider as alpha, so the wallpaper is frosted rather than
+    // sharp. At 100 % the island stays solid and no capture is taken at all.
+    let blur_on = app.settings.skin == IslandSkin::Static && opacity < 0.999;
+    if blur_on && body.is_none() {
+        r.push_sheet_clip(px, py, pw, ph, top_r, top_r, rad, rad, mix_ext, 30.0, rad, 1.0);
+        r.draw_backdrop(px, py, pw + mix_ext, ph, appear);
+        r.pop_round_clip();
+    }
     if let Some(g) = &body {
         r.fill_path(g, p.panel.mul_a(solid_a));
         // Wet-looking rim light around the jelly.
         r.stroke_path(g, 1.0, p.ov(0.055).mul_a(solid_a));
-    } else if !glass_drawn {
+        // Mixer card: the island visually stretches to the right instead of
+        // opening a separate window. The overlay is the same colour, so the
+        // player keeps its rounded left edge and the join is invisible.
+        if mix_ext > 0.5 {
+            r.fill_rrect_corners(
+                px + pw - 30.0,
+                py,
+                mix_ext + 30.0,
+                ph,
+                0.0,
+                rad,
+                rad,
+                0.0,
+                p.panel.mul_a(solid_a),
+            );
+        }
+    } else if mix_ext > 0.5 {
+        r.fill_sheet(
+            px,
+            py,
+            pw,
+            ph,
+            top_r,
+            top_r,
+            rad,
+            rad,
+            mix_ext,
+            30.0,
+            rad,
+            p.panel.mul_a(solid_a),
+        );
+    } else {
         r.fill_rrect_corners(px, py, pw, ph, top_r, top_r, rad, rad, p.panel.mul_a(solid_a));
     }
 
-    // Mixer card: the island visually stretches to the right instead of
-    // opening a separate window. The overlay is the same colour, so the
-    // player keeps its rounded left edge and the join is invisible.
-    let mixer_ext = app.mixer_extra() * app.t.clamp(0.0, 1.0);
-    if mixer_ext > 0.5 && !glass_drawn {
-        r.fill_rrect_corners(
-            px + pw - 30.0,
-            py,
-            mixer_ext + 30.0,
-            ph,
-            0.0,
-            rad,
-            rad,
-            0.0,
-            p.panel.mul_a(solid_a),
-        );
-    }
     let e = app.t.clamp(0.0, 1.0);
     let mut collapsed_a =
         ((1.0 - e * 1.6).clamp(0.0, 1.0)) * (1.0 - app.toast_a.clamp(0.0, 1.0));
@@ -8319,11 +8325,6 @@ fn settings_view(r: &mut Renderer, app: &mut App, px: f32, py: f32, pw: f32, ph:
                 app.settings.skin == IslandSkin::Liquid,
                 Hit::SetSkin(IslandSkin::Liquid),
             ),
-            (
-                "Стекло",
-                app.settings.skin == IslandSkin::Glass,
-                Hit::SetSkin(IslandSkin::Glass),
-            ),
         ],
         a,
         interactive,
@@ -8332,12 +8333,11 @@ fn settings_view(r: &mut Renderer, app: &mut App, px: f32, py: f32, pw: f32, ph:
     );
     y += 30.0;
     let skin_hint = match app.settings.skin {
-        IslandSkin::Static => "Плотный фон выбранного цвета: спокойный и предсказуемый.",
+        IslandSkin::Static => {
+            "Ровный фон выбранного цвета; ползунок прозрачности добавляет размытие рабочего стола."
+        }
         IslandSkin::Liquid => {
             "Жидкий остров ведёт себя как желе: дрожит от музыки и тянется за курсором."
-        }
-        IslandSkin::Glass => {
-            "Стекло преломляет стол за островом. На скриншотах острова не будет."
         }
     };
     r.text_wrap(
@@ -8672,7 +8672,7 @@ fn settings_view(r: &mut Renderer, app: &mut App, px: f32, py: f32, pw: f32, ph:
         y,
         w,
         "Прозрачность острова",
-        "Насколько фон пропускает рабочий стол; текст остаётся читаемым",
+        "Насколько фон пропускает размытый рабочий стол; текст остаётся читаемым",
         app.settings.opacity,
         40,
         100,

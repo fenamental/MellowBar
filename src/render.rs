@@ -259,14 +259,15 @@ pub struct Renderer {
     /// Size of the frame currently on screen, in device pixels.
     cur_w: u32,
     cur_h: u32,
-    /// Liquid-glass material for the current panel geometry, in device pixels.
-    glass: Option<ID2D1Bitmap>,
-    glass_dims: (u32, u32),
-    /// Desktop copy used to build the glass. Grown on demand, never shrunk.
+    /// Blurred desktop copy drawn under the translucent panel, in device
+    /// pixels. `None` when the island is fully opaque or the capture failed.
+    backdrop: Option<ID2D1Bitmap>,
+    backdrop_dims: (u32, u32),
+    /// Desktop copy used to build the backdrop. Grown on demand, never shrunk.
     cap: Option<DesktopCapture>,
 }
 
-/// Off-screen copy of the desktop, kept between frames so the glass refresh
+/// Off-screen copy of the desktop, kept between frames so the backdrop refresh
 /// does not allocate a DIB every time.
 #[allow(dead_code)]
 struct DesktopCapture {
@@ -379,8 +380,8 @@ impl Renderer {
                 grads: HashMap::new(),
                 cur_w: 0,
                 cur_h: 0,
-                glass: None,
-                glass_dims: (0, 0),
+                backdrop: None,
+                backdrop_dims: (0, 0),
                 cap: None,
             };
             r.brush.SetColor(&Color::WHITE.d2d());
@@ -397,8 +398,8 @@ impl Renderer {
     }
 
     /// Copy the desktop rectangle `w × h` at (`x`, `y`) squeezed into a
-    /// `dw × dh` buffer. The glass is blurred anyway, so a smaller copy keeps
-    /// the cost low without a visible difference.
+    /// `dw × dh` buffer. The copy is blurred before it is used, so a smaller
+    /// buffer keeps the cost low without a visible difference.
     pub fn capture_scaled(
         &mut self,
         x: i32,
@@ -442,7 +443,7 @@ impl Renderer {
                     Ok(b) => b,
                     Err(_) => {
                         ReleaseDC(None, screen);
-                        log("glass: capture DIB failed");
+                        log("backdrop: capture DIB failed");
                         return None;
                     }
                 };
@@ -490,9 +491,8 @@ impl Renderer {
         }
     }
 
-    /// Upload the composed glass pixels (premultiplied BGRA) as the material
-    /// used by `draw_glass`.
-    pub fn set_glass(&mut self, rgba: &[u8], w: u32, h: u32) {
+    /// Upload the blurred backdrop (opaque BGRA) used by `draw_backdrop`.
+    pub fn set_backdrop(&mut self, rgba: &[u8], w: u32, h: u32) {
         if w == 0 || h == 0 || rgba.len() < (w * h * 4) as usize {
             return;
         }
@@ -511,27 +511,27 @@ impl Renderer {
                 .CreateBitmap(size, Some(rgba.as_ptr() as *const c_void), w * 4, &props as *const _)
             {
                 Ok(bmp) => {
-                    self.glass = Some(bmp);
-                    self.glass_dims = (w, h);
+                    self.backdrop = Some(bmp);
+                    self.backdrop_dims = (w, h);
                 }
-                Err(e) => log(&format!("glass: bitmap failed {:?}", e)),
+                Err(e) => log(&format!("backdrop: bitmap failed {:?}", e)),
             }
         }
     }
 
-    /// Draw the glass material at a logical rect. Returns false when no frame
-    /// has been composed yet, so the caller can fall back to a solid fill.
-    pub fn draw_glass(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
-        if self.glass_dims.0 == 0 || w <= 0.0 || h <= 0.0 {
+    /// Draw the blurred backdrop at a logical rect, at `opacity`. Returns false
+    /// when no capture is ready, so the caller can fall back to a solid fill.
+    pub fn draw_backdrop(&mut self, x: f32, y: f32, w: f32, h: f32, opacity: f32) -> bool {
+        if self.backdrop_dims.0 == 0 || w <= 0.0 || h <= 0.0 || opacity <= 0.0 {
             return false;
         }
-        let Some(bmp) = self.glass.clone() else { return false };
+        let Some(bmp) = self.backdrop.clone() else { return false };
         unsafe {
             let dst = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
             let _ = self.rt.DrawBitmap(
                 &bmp,
                 Some(&dst),
-                1.0,
+                opacity.clamp(0.0, 1.0),
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
@@ -539,10 +539,10 @@ impl Renderer {
         true
     }
 
-    /// Drop the composed material, e.g. when the skin changes.
-    pub fn clear_glass(&mut self) {
-        self.glass = None;
-        self.glass_dims = (0, 0);
+    /// Drop the captured backdrop, e.g. when the island becomes opaque again.
+    pub fn clear_backdrop(&mut self) {
+        self.backdrop = None;
+        self.backdrop_dims = (0, 0);
     }
 
     /// Present the top `logical_w × logical_h` pixels of the frame and resize
@@ -832,6 +832,100 @@ impl Renderer {
         }
     }
 
+    /// Fill the island sheet (body + mixer card) as one shape. Filling the two
+    /// rects separately would blend a translucent colour twice in their overlap
+    /// and leave a darker stripe at the join.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_sheet(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        tl: f32,
+        tr: f32,
+        br: f32,
+        bl: f32,
+        mix: f32,
+        join: f32,
+        rad: f32,
+        c: Color,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        if let Ok(geo) = self.sheet_geometry(x, y, w, h, tl, tr, br, bl, mix, join, rad) {
+            self.fill_path(&geo, c);
+        }
+    }
+
+    /// Clip subsequent drawing to the same sheet, e.g. the blurred backdrop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_sheet_clip(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        tl: f32,
+        tr: f32,
+        br: f32,
+        bl: f32,
+        mix: f32,
+        join: f32,
+        rad: f32,
+        opacity: f32,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let geo = match self.sheet_geometry(x, y, w, h, tl, tr, br, bl, mix, join, rad) {
+            Ok(geo) => geo,
+            Err(_) => return,
+        };
+        unsafe {
+            let Ok(layer) = self.rt.CreateLayer(None) else { return };
+            let mut lp: D2D1_LAYER_PARAMETERS = std::mem::zeroed();
+            lp.contentBounds = D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + w + mix.max(0.0),
+                bottom: y + h,
+            };
+            lp.geometricMask = ManuallyDrop::new(Some(geo.clone().into()));
+            lp.maskAntialiasMode = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
+            lp.maskTransform = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 };
+            lp.opacity = opacity.clamp(0.0, 1.0);
+            lp.layerOptions = D2D1_LAYER_OPTIONS_NONE;
+            self.rt.PushLayer(&lp, &layer);
+            self.masks.push((geo.into(), layer));
+        }
+    }
+
+    /// Body plus the mixer card as one winding geometry, so their deliberate
+    /// overlap fills and clips exactly once.
+    fn sheet_geometry(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        tl: f32,
+        tr: f32,
+        br: f32,
+        bl: f32,
+        mix: f32,
+        join: f32,
+        rad: f32,
+    ) -> windows::core::Result<ID2D1PathGeometry> {
+        self.path_union(|p| {
+            p.round_rect_corners(x, y, w, h, tl, tr, br, bl);
+            if mix > 0.5 {
+                p.round_rect_corners(x + w - join, y, mix + join, h, 0.0, rad, rad, 0.0);
+            }
+        })
+    }
+
     pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, c: Color) {
         if r <= 0.0 {
             return;
@@ -878,10 +972,25 @@ impl Renderer {
     }
 
     pub fn path(&self, build: impl FnOnce(&PathBuilder)) -> windows::core::Result<ID2D1PathGeometry> {
+        self.path_mode(D2D1_FILL_MODE_ALTERNATE, build)
+    }
+
+    /// A path filled by the winding rule: overlapping sub-paths merge into one
+    /// union instead of punching a hole, which is what the island body and the
+    /// mixer card need.
+    fn path_union(&self, build: impl FnOnce(&PathBuilder)) -> windows::core::Result<ID2D1PathGeometry> {
+        self.path_mode(D2D1_FILL_MODE_WINDING, build)
+    }
+
+    fn path_mode(
+        &self,
+        mode: D2D1_FILL_MODE,
+        build: impl FnOnce(&PathBuilder),
+    ) -> windows::core::Result<ID2D1PathGeometry> {
         unsafe {
             let g = self.d2d.CreatePathGeometry()?;
             let sink = g.Open()?;
-            let _ = sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+            let _ = sink.SetFillMode(mode);
             build(&PathBuilder { sink: &sink, open: std::cell::Cell::new(false) });
             if let Err(e) = sink.Close() {
                 log(&format!("geometry close failed: {:?}", e));

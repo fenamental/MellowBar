@@ -4,9 +4,9 @@ mod app;
 mod agent;
 mod ai;
 mod appicon;
+mod backdrop;
 mod discord;
 mod drag;
-mod glass;
 mod icons;
 mod media;
 mod render;
@@ -704,11 +704,12 @@ fn main() {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
         let mut msg = MSG::default();
-        // Liquid-glass state: whether the window is currently hidden from
-        // screen capture, whether that worked, and when to refresh the material.
-        let mut glass_excl = false;
-        let mut glass_ok = true;
-        let mut next_glass = Instant::now();
+        // Blurred-transparency state: whether the island is currently hidden
+        // from screen capture, whether that worked, and when to refresh the
+        // backdrop.
+        let mut backdrop_excl = false;
+        let mut backdrop_ok = true;
+        let mut next_backdrop = Instant::now();
         'outer: loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
@@ -759,30 +760,32 @@ fn main() {
                 );
                 app.dirty = true;
             }
-            // Liquid glass: exclude the island from screen capture so the
-            // backdrop under it is the desktop itself, then refresh the
-            // material a few times per second.
-            let want_glass = app.settings.skin == IslandSkin::Glass;
-            if want_glass != glass_excl {
-                let aff = if want_glass {
+            // Blurred transparency: exclude the island from screen capture so
+            // the copy below it is the desktop itself, then refresh the blurred
+            // backdrop a few times per second. At 100 % opacity the island is
+            // solid, nothing is captured and it appears in screenshots as usual.
+            let want_backdrop =
+                app.settings.skin == IslandSkin::Static && app.settings.opacity < 100;
+            if want_backdrop != backdrop_excl {
+                let aff = if want_backdrop {
                     WDA_EXCLUDEFROMCAPTURE
                 } else {
                     WDA_NONE
                 };
-                glass_ok = SetWindowDisplayAffinity(hwnd, aff).is_ok();
-                glass_excl = want_glass;
-                renderer.clear_glass();
+                backdrop_ok = SetWindowDisplayAffinity(hwnd, aff).is_ok();
+                backdrop_excl = want_backdrop;
+                renderer.clear_backdrop();
                 app.dirty = true;
-                if want_glass && !glass_ok {
-                    render::log("glass: capture exclusion unavailable");
+                if want_backdrop && !backdrop_ok {
+                    render::log("backdrop: capture exclusion unavailable");
                 }
             }
-            if want_glass && glass_ok && !app.hidden && Instant::now() >= next_glass {
-                refresh_glass(&mut renderer, app, win_x, win_y);
-                // The backdrop is alive while the island is open and calm when
-                // it is a small idle pill.
-                let ms = if app.expanded || app.t < 0.999 { 40 } else { 140 };
-                next_glass = Instant::now() + Duration::from_millis(ms);
+            if want_backdrop && backdrop_ok && !app.hidden && Instant::now() >= next_backdrop {
+                refresh_backdrop(&mut renderer, app, win_x, win_y);
+                // Keep up with windows moving behind the island while it is
+                // open; the idle pill can be lazier.
+                let ms = if app.expanded || app.t < 0.999 { 60 } else { 160 };
+                next_backdrop = Instant::now() + Duration::from_millis(ms);
                 app.dirty = true;
             }
             // Keep the jelly aware of the cursor even while it hovers just
@@ -930,68 +933,59 @@ fn solid_bmp(rgb: u32) -> Vec<u8> {
     v
 }
 
-/// Geometry for the glass material, shared by the live window and snapshots.
-/// Returns device-pixel parameters, the panel origin in logical units and the
-/// material size in device pixels.
-fn glass_geometry(app: &App, scale: f32) -> (glass::Params, f32, f32, u32, u32) {
-    let (px, py, pw, ph, rad) = app.panel_geom();
-    let top_r = rad * (1.0 - app.shape_t.clamp(0.0, 1.0));
+/// Device-pixel rectangle of the island body plus the mixer card, and the panel
+/// origin in logical units. Shared by the live window and the snapshots.
+fn backdrop_rect(app: &App, scale: f32) -> (f32, f32, u32, u32) {
+    let (px, py, pw, ph, _) = app.panel_geom();
     let mix = app.mixer_extra() * app.t.clamp(0.0, 1.0);
-    let mut p = glass::Params::new(scale);
-    p.body_w = pw * scale;
-    p.mixer_w = mix * scale;
-    p.overlap = 30.0 * scale;
-    p.rad_top = top_r * scale;
-    p.rad_bottom = rad * scale;
-    p.tint = ui::glass_tint(app);
-    let w = (p.body_w + p.mixer_w).round().max(1.0) as u32;
+    let w = ((pw + mix) * scale).round().max(1.0) as u32;
     let h = (ph * scale).round().max(1.0) as u32;
-    (p, px, py, w, h)
+    (px, py, w, h)
 }
 
-/// The glass is soft by nature, so it is composed at half the device
-/// resolution and stretched back by Direct2D. That keeps a ~30 Hz refresh cheap
-/// on high-DPI screens.
-const GLASS_FACTOR: f32 = 0.45;
+/// The blurred copy is soft by nature, so it is captured at roughly a third of
+/// the device resolution and stretched back by Direct2D. That keeps the
+/// downscale, the blur and the upload cheap even on high-DPI screens.
+const BACKDROP_FACTOR: f32 = 0.34;
 
-/// Copy the desktop under the island and compose a fresh glass frame into the
-/// renderer. Cheap enough to run ~30 times a second while the island is open.
-fn refresh_glass(r: &mut Renderer, app: &App, win_x: i32, win_y: i32) {
+/// Blur radius of the backdrop in logical points. Large enough that text and
+/// windows behind the island turn into colour, not shapes.
+const BACKDROP_BLUR: f32 = 18.0;
+
+/// Capture the desktop under the island, blur it and hand it to the renderer.
+/// Costs a couple of milliseconds, so it runs ~15 times a second.
+fn refresh_backdrop(r: &mut Renderer, app: &App, win_x: i32, win_y: i32) {
     let scale = r.scale();
-    let (p, px, py, w, h) = glass_geometry(app, scale);
+    let (px, py, w, h) = backdrop_rect(app, scale);
     if w < 8 || h < 8 {
         return;
     }
-    let cw = ((w as f32 * GLASS_FACTOR).round() as u32).max(8);
-    let ch = ((h as f32 * GLASS_FACTOR).round() as u32).max(8);
+    let cw = ((w as f32 * BACKDROP_FACTOR).round() as u32).max(8);
+    let ch = ((h as f32 * BACKDROP_FACTOR).round() as u32).max(8);
     let sx = win_x + (px * scale).round() as i32;
     let sy = win_y + (py * scale).round() as i32;
     let Some((src, stride)) = r.capture_scaled(sx, sy, w, h, cw, ch) else {
         return;
     };
-    let img = glass::compose(
-        src,
-        stride,
-        cw as usize,
-        ch as usize,
-        &p.scaled(GLASS_FACTOR),
-        ui::appear_alpha(app),
-    );
-    r.set_glass(&img, cw, ch);
+    let sigma = BACKDROP_BLUR * scale * BACKDROP_FACTOR;
+    let img = backdrop::blur(src, stride, cw as usize, ch as usize, sigma);
+    r.set_backdrop(&img, cw, ch);
 }
 
-/// Glass over a synthetic backdrop, for the documentation snapshots.
-fn demo_glass(r: &mut Renderer, app: &App) {
+/// The same blurred backdrop over a synthetic desktop, for the documentation
+/// snapshots (a real capture would show the wallpaper of whoever builds them).
+fn demo_backdrop(r: &mut Renderer, app: &App) {
     let scale = r.scale();
-    let (p, _, _, w, h) = glass_geometry(app, scale);
+    let (_, _, w, h) = backdrop_rect(app, scale);
     if w < 8 || h < 8 {
         return;
     }
-    let cw = ((w as f32 * GLASS_FACTOR).round() as u32).max(8);
-    let ch = ((h as f32 * GLASS_FACTOR).round() as u32).max(8);
-    let src = glass::demo_backdrop(cw as usize, ch as usize);
-    let img = glass::compose(&src, cw as usize * 4, cw as usize, ch as usize, &p.scaled(GLASS_FACTOR), 1.0);
-    r.set_glass(&img, cw, ch);
+    let cw = ((w as f32 * BACKDROP_FACTOR).round() as u32).max(8);
+    let ch = ((h as f32 * BACKDROP_FACTOR).round() as u32).max(8);
+    let src = backdrop::demo_desktop(cw as usize, ch as usize);
+    let sigma = BACKDROP_BLUR * scale * BACKDROP_FACTOR;
+    let img = backdrop::blur(&src, cw as usize * 4, cw as usize, ch as usize, sigma);
+    r.set_backdrop(&img, cw, ch);
 }
 
 fn snapshots(dir: &str) {
@@ -1283,13 +1277,12 @@ fn snapshots(dir: &str) {
     ];
     app.settings.dock_enabled = true;
     render(&mut rtall, &mut app, "expanded_music");
-    // Liquid-glass material over a colourful stand-in for the desktop.
-    app.settings.skin = IslandSkin::Glass;
-    app.skin_t = 0.0;
-    demo_glass(&mut rtall, &app);
-    render(&mut rtall, &mut app, "glass_music");
-    app.settings.skin = IslandSkin::Static;
-    rtall.clear_glass();
+    // Blurred transparency over a colourful stand-in for the desktop.
+    app.settings.opacity = 78;
+    demo_backdrop(&mut rtall, &app);
+    render(&mut rtall, &mut app, "transparency_music");
+    rtall.clear_backdrop();
+    app.settings.opacity = 100;
     app.snap.playing = false;
     app.eq = [
         3.0, 3.6, 2.8, 4.0, 3.2, 2.8,
@@ -1329,13 +1322,12 @@ fn snapshots(dir: &str) {
     app.hover = Some(app::Hit::MixerHover(app::MixerTarget::App(5150)));
     app.mixer_glow = vec![(app::MixerTarget::App(5150), 1.0)];
     render(&mut rwide, &mut app, "expanded_music_mixer");
-    app.settings.skin = IslandSkin::Glass;
-    app.skin_t = 0.0;
-    demo_glass(&mut rwide, &app);
-    render(&mut rwide, &mut app, "glass_music_mixer");
-    app.settings.skin = IslandSkin::Static;
-    app.skin_t = 0.0;
-    rwide.clear_glass();
+    // Same frame with blurred transparency over a stand-in for the desktop.
+    app.settings.opacity = 78;
+    demo_backdrop(&mut rwide, &app);
+    render(&mut rwide, &mut app, "transparency_mixer");
+    rwide.clear_backdrop();
+    app.settings.opacity = 100;
     app.mixer_t = 0.0;
     app.hover = None;
     app.mixer_glow.clear();
@@ -1846,10 +1838,6 @@ fn snapshots(dir: &str) {
     app.set_skin_now(IslandSkin::Liquid);
     app.settings_scroll = 0.0;
     render(&mut rtall, &mut app, "expanded_settings_liquid_skin");
-    app.set_skin_now(IslandSkin::Glass);
-    demo_glass(&mut rtall, &app);
-    render(&mut rtall, &mut app, "expanded_settings_glass_skin");
-    rtall.clear_glass();
     app.set_skin_now(IslandSkin::Static);
     app.settings_scroll = 0.0;
     app.settings_section = app::SettingsSection::Ai;
