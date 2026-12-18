@@ -688,6 +688,9 @@ pub struct App {
     pub pending_caret: Option<(EditTarget, f32, f32, bool)>,
     pub settings: Settings,
     pub settings_section: SettingsSection,
+    /// Set by the gear / AI settings shortcut. The main loop turns it into the
+    /// detached settings window and clears the field.
+    pub settings_request: Option<SettingsSection>,
     /// Which AI settings text field currently has the keyboard.
     pub ai_focus: Option<AiField>,
     pub ai_edit: Sel,
@@ -1232,6 +1235,7 @@ impl App {
             pending_caret: None,
             settings,
             settings_section: SettingsSection::General,
+            settings_request: None,
             ai_focus: None,
             ai_edit: Sel::default(),
             ai_scroll_x: 0.0,
@@ -4047,8 +4051,36 @@ impl App {
         }
     }
 
-    fn save(&self) {
+    pub(crate) fn save(&self) {
         system::save_settings(&self.settings);
+    }
+
+    /// Ask the main loop to open the detached settings window. The island
+    /// folds back into its capsule so the window does not overlap it.
+    pub fn request_settings(&mut self, section: SettingsSection) {
+        self.settings_request = Some(section);
+        self.set_expanded(false);
+        self.dirty = true;
+    }
+
+    /// Percent chosen with the "Размер" slider in the settings window.
+    pub fn apply_ui_scale_pct(&mut self, pct: u32) {
+        self.settings.ui_scale = pct.clamp(80, 200);
+        self.commit_ui_scale();
+        self.dirty = true;
+    }
+
+    /// Percent chosen with the "Ширина" slider in the settings window.
+    pub fn apply_width_pct(&mut self, pct: u32) {
+        self.settings.width = pct.clamp(100, 160);
+        self.save();
+        self.dirty = true;
+    }
+
+    pub fn apply_opacity_pct(&mut self, pct: u32) {
+        self.settings.opacity = pct.clamp(40, 100);
+        self.save();
+        self.dirty = true;
     }
 
     /// Start a forecast request on a worker thread. Only one request is in
@@ -4374,6 +4406,12 @@ impl App {
         self.mouse_in = true;
         self.pointer = Some((x, y));
         self.leave_at = None;
+        // A detached window (settings, native shortcut picker) owns the screen;
+        // hovering the island behind it must not unfold the panel.
+        if self.dialog_open {
+            self.hover = None;
+            return;
+        }
         if self.welcome_active {
             self.hover = None;
             return;
@@ -4503,10 +4541,11 @@ impl App {
         }
         match hit {
             Some(Hit::Tab(t)) => {
-                if t == Tab::Settings && self.tab != Tab::Settings {
-                    self.settings_scroll = 0.0;
-                    self.settings_scroll_target = 0.0;
-                    self.toggle_anims.clear();
+                // The gear no longer unfolds an in-island page: it opens the
+                // detached settings window and leaves the current tab alone.
+                if t == Tab::Settings {
+                    self.request_settings(SettingsSection::General);
+                    return;
                 }
                 if t != Tab::Settings || self.picker.is_some() {
                     self.picker = None;
@@ -4634,13 +4673,7 @@ impl App {
                 self.dirty = true;
             }
             Some(Hit::ChatConfig) => {
-                self.tab = Tab::Settings;
-                self.settings_section = SettingsSection::Ai;
-                self.settings_scroll = 0.0;
-                self.settings_scroll_target = 0.0;
-                self.toggle_anims.clear();
-                self.chat_focused = false;
-                self.dirty = true;
+                self.request_settings(SettingsSection::Ai);
             }
             Some(Hit::DiscordMic) => {
                 self.discord.toggle_mic();

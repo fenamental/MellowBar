@@ -10,6 +10,7 @@ mod drag;
 mod icons;
 mod media;
 mod render;
+mod settings_ui;
 mod spectrum;
 mod system;
 mod tools;
@@ -412,6 +413,7 @@ unsafe fn tray_menu(hwnd: HWND, left_click: bool) {
     }
     let Ok(menu) = CreatePopupMenu() else { return };
     let _ = AppendMenuW(menu, MF_STRING, 1, w!("Открыть / скрыть"));
+    let _ = AppendMenuW(menu, MF_STRING, 3, w!("Настройки"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
     let _ = AppendMenuW(menu, MF_STRING, 2, w!("Выход"));
     let mut pt = POINT::default();
@@ -421,6 +423,11 @@ unsafe fn tray_menu(hwnd: HWND, left_click: bool) {
     let _ = DestroyMenu(menu);
     match cmd {
         1 => toggle_window(hwnd),
+        3 => {
+            if !ptr.is_null() {
+                (*ptr).request_settings(app::SettingsSection::General);
+            }
+        }
         2 => {
             if !ptr.is_null() {
                 (*ptr).quit = true;
@@ -723,6 +730,12 @@ fn main() {
             if app.quit {
                 break;
             }
+            // The gear and the AI shortcut only raise a request; the detached
+            // window itself lives outside the island and is driven here.
+            if let Some(section) = app.settings_request.take() {
+                settings_ui::request(app, section, app_icon);
+            }
+            settings_ui::tick(app);
             // The interface-scale slider rewrites `app.scale`. Rebuild the
             // render surface once and keep the island centred at the top.
             if (app.scale - scale).abs() > 0.0005 {
@@ -888,6 +901,7 @@ fn main() {
         nid.hWnd = hwnd;
         nid.uID = 1;
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        settings_ui::destroy();
         let _ = DestroyWindow(hwnd);
         drop(Box::from_raw(APP_PTR));
         let _ = DestroyIcon(app_icon);
@@ -1009,6 +1023,8 @@ fn snapshots(dir: &str) {
     // below switch it on.
     app.settings.new_year_snow = false;
     app.settings.new_year_garland = false;
+    // The detached settings window gets its own tall pages.
+    settings_ui::snapshots(dir, &mut app);
     let mut r = match Renderer::new(WIN_W, WIN_H, scale) {
         Ok(r) => r,
         Err(_) => return,
