@@ -180,6 +180,7 @@ enum Hit {
     Browser(usize),
     RemoveApp(usize),
     PickOpen,
+    PickFile,
     Pick(usize),
     PickDone,
     DockAdd,
@@ -395,10 +396,14 @@ pub struct SettingsUi {
     /// Animated theme mix (0 = dark, 1 = light) and accent colour.
     theme_t: f32,
     accent_cur: Color,
-    slider_anims: Vec<(Slider, f32)>,
+    slider_anims: Vec<(Slider, f32, f32)>,
     /// Animated selection index of each segmented control, keyed by its first
     /// hit. Stores an index, not a fraction, so switching pages slides the pill.
-    seg_anims: Vec<(Hit, f32)>,
+    seg_anims: Vec<(Hit, f32, f32)>,
+    /// Where the sidebar highlight and its visibility are heading; the actual
+    /// easing runs in `tick`, like every other control animation.
+    nav_target: f32,
+    nav_a_target: f32,
     /// Set when the captured wallpaper behind the window is stale.
     backdrop_dirty: bool,
     backdrop_ok: bool,
@@ -428,8 +433,7 @@ pub struct SettingsUi {
     dt: f32,
     last: Instant,
     next_blink: Instant,
-    anim_until: Option<Instant>,
-    toggle_anims: Vec<(Hit, f32)>,
+    toggle_anims: Vec<(Hit, f32, f32)>,
     scroll_grab: Option<f32>,
     text_hits: Vec<(AiField, Rect, bool)>,
     scale: f32,
@@ -450,6 +454,8 @@ impl SettingsUi {
             page_t: 1.0,
             nav_y: -1.0,
             nav_a: 1.0,
+            nav_target: -1.0,
+            nav_a_target: 1.0,
             theme_t: 0.0,
             accent_cur: Color::rgb(0x0A84FF),
             slider_anims: Vec::new(),
@@ -482,7 +488,6 @@ impl SettingsUi {
             dt: 0.0,
             last: Instant::now(),
             next_blink: Instant::now(),
-            anim_until: None,
             toggle_anims: Vec::new(),
             scroll_grab: None,
             text_hits: Vec::new(),
@@ -634,76 +639,99 @@ impl SettingsUi {
         self.hits.iter().find(|(h, _)| *h == hit).map(|(_, r)| *r)
     }
 
+    /// Report the target of a toggle switch and return its current animated
+    /// value. The easing itself runs in `tick`: it keeps moving on every loop
+    /// iteration instead of depending on a new dirty frame from the UI.
     fn toggle_anim(&mut self, hit: Hit, on: bool) -> f32 {
         let target = if on { 1.0 } else { 0.0 };
-        let Some(i) = self.toggle_anims.iter().position(|(h, _)| *h == hit) else {
-            self.toggle_anims.push((hit, target));
-            return target;
-        };
-        let dt = self.dt;
-        let mut value = self.toggle_anims[i].1;
-        if dt <= 0.0 || (value - target).abs() < 0.001 {
-            value = target;
-        } else {
-            let k = 1.0 - (-dt / 0.055).exp();
-            value += (target - value) * k;
-            if (target - value).abs() < 0.006 {
-                value = target;
-            } else {
-                self.dirty = true;
+        if let Some(i) = self.toggle_anims.iter().position(|(h, _, _)| *h == hit) {
+            if (self.toggle_anims[i].2 - target).abs() > 0.0001 {
+                self.toggle_anims[i].2 = target;
             }
+            self.toggle_anims[i].1
+        } else {
+            self.toggle_anims.push((hit, target, target));
+            target
         }
-        self.toggle_anims[i].1 = value;
-        value
     }
 
-    /// Eased slider position. The value itself is committed immediately, the
-    /// knob and the accent fill catch up over a few frames.
+    /// Same for sliders: the value in settings is committed at once, while the
+    /// knob and the accent fill glide towards it in `tick`.
     fn slider_anim(&mut self, slider: Slider, target: f32) -> f32 {
         let target = target.clamp(0.0, 1.0);
-        let Some(i) = self.slider_anims.iter().position(|(s, _)| *s == slider) else {
-            self.slider_anims.push((slider, target));
-            return target;
-        };
-        let dt = self.dt;
-        let mut value = self.slider_anims[i].1;
-        if dt <= 0.0 || (value - target).abs() < 0.001 {
-            value = target;
-        } else {
-            let k = 1.0 - (-dt / 0.06).exp();
-            value += (target - value) * k;
-            if (target - value).abs() < 0.004 {
-                value = target;
-            } else {
-                self.dirty = true;
+        if let Some(i) = self.slider_anims.iter().position(|(s, _, _)| *s == slider) {
+            if (self.slider_anims[i].2 - target).abs() > 0.0001 {
+                self.slider_anims[i].2 = target;
             }
+            self.slider_anims[i].1
+        } else {
+            self.slider_anims.push((slider, target, target));
+            target
         }
-        self.slider_anims[i].1 = value;
-        value
     }
 
     /// Eased selected index of a segmented control. `-1` means "nothing
     /// selected", so the sliding pill can fade out instead of jumping.
     fn seg_anim(&mut self, key: Hit, target: f32) -> f32 {
-        let Some(i) = self.seg_anims.iter().position(|(h, _)| *h == key) else {
-            self.seg_anims.push((key, target));
-            return target;
-        };
-        let dt = self.dt;
-        let mut value = self.seg_anims[i].1;
-        if dt <= 0.0 || (value - target).abs() < 0.001 {
-            value = target;
+        if let Some(i) = self.seg_anims.iter().position(|(h, _, _)| *h == key) {
+            if (self.seg_anims[i].2 - target).abs() > 0.0001 {
+                self.seg_anims[i].2 = target;
+            }
+            self.seg_anims[i].1
         } else {
-            let k = 1.0 - (-dt / 0.095).exp();
-            value += (target - value) * k;
-            if (target - value).abs() < 0.004 {
-                value = target;
+            self.seg_anims.push((key, target, target));
+            target
+        }
+    }
+
+    /// Advance every control animation by the current frame time. Called once
+    /// per loop iteration before drawing, so switches, sliders, segment pills
+    /// and the sidebar highlight always reach their targets.
+    fn advance_anims(&mut self) {
+        let dt = self.dt;
+        if dt <= 0.0 {
+            return;
+        }
+        let mut moving = false;
+        for (_, v, t) in self.toggle_anims.iter_mut() {
+            moving |= step_to(v, *t, dt, 0.042, 0.003);
+        }
+        for (_, v, t) in self.slider_anims.iter_mut() {
+            moving |= step_to(v, *t, dt, 0.035, 0.0015);
+        }
+        for (_, v, t) in self.seg_anims.iter_mut() {
+            moving |= step_to(v, *t, dt, 0.07, 0.002);
+        }
+        if self.nav_target >= 0.0 {
+            if self.nav_y < 0.0 {
+                self.nav_y = self.nav_target;
             } else {
-                self.dirty = true;
+                moving |= step_to(&mut self.nav_y, self.nav_target, dt, 0.075, 0.2);
             }
         }
-        self.seg_anims[i].1 = value;
-        value
+        let na = self.nav_a_target;
+        moving |= step_to(&mut self.nav_a, na, dt, 0.09, 0.004);
+        if moving {
+            self.dirty = true;
+        }
+    }
+}
+
+/// Exponential ease of `value` towards `target`. Returns true while the value
+/// is still visibly moving away from the target.
+fn step_to(value: &mut f32, target: f32, dt: f32, tau: f32, eps: f32) -> bool {
+    let diff = target - *value;
+    if diff.abs() <= eps {
+        *value = target;
+        return false;
+    }
+    let k = 1.0 - (-dt / tau).exp();
+    *value += diff * k;
+    if (target - *value).abs() < eps {
+        *value = target;
+        false
+    } else {
+        true
     }
 }
 
@@ -899,6 +927,8 @@ pub fn request(app: &mut App, section: SettingsSection, icon: HICON) {
         ui.page_t = 1.0;
         ui.nav_y = -1.0;
         ui.nav_a = 1.0;
+        ui.nav_target = -1.0;
+        ui.nav_a_target = 1.0;
         ui.open_t = 0.0;
         ui.theme_t = ui.theme_target(app);
         ui.accent_cur = Color::rgb(app.settings.accent_color);
@@ -1014,6 +1044,8 @@ pub fn tick(app: &mut App) {
             ui.page_t = (ui.page_t + ui.dt / 0.17).min(1.0);
             ui.dirty = true;
         }
+        // Switches, sliders, segmented pills and the nav highlight.
+        ui.advance_anims();
 
         // ---- desktop capture behind the window --------------------------
         if ui.backdrop_dirty && !ui.closing {
@@ -1041,13 +1073,6 @@ pub fn tick(app: &mut App) {
             ui.preview_t = target;
         }
 
-        if let Some(until) = ui.anim_until {
-            if now < until {
-                ui.dirty = true;
-            } else {
-                ui.anim_until = None;
-            }
-        }
         if now >= ui.next_blink {
             ui.next_blink = now + Duration::from_millis(110);
             if ui.search_active || app.ai_focus.is_some() {
@@ -1677,6 +1702,21 @@ impl SettingsUi {
                 self.picker_scroll = 0.0;
                 self.dirty = true;
             }
+            Hit::PickFile => {
+                if let Some(name) = system::pick_app_process(hwnd) {
+                    if !app
+                        .settings
+                        .excluded_apps
+                        .iter()
+                        .any(|p| p.eq_ignore_ascii_case(&name))
+                    {
+                        app.settings.excluded_apps.push(name);
+                        app.settings.excluded_apps.sort();
+                        app.save();
+                        app.dirty = true;
+                    }
+                }
+            }
             Hit::Pick(_) => {}
             Hit::PickDone => {
                 self.picker = None;
@@ -1784,7 +1824,6 @@ impl SettingsUi {
                 self.backdrop_dirty = true;
             }
         }
-        self.anim_until = Some(Instant::now() + Duration::from_millis(260));
         app.save();
         app.dirty = true;
     }
@@ -2059,7 +2098,10 @@ impl SettingsUi {
         };
         r.pop_round_clip();
 
-        self.max_scroll = (bottom - CONTENT_TOP - CONTENT_H + 24.0).max(0.0);
+        // `bottom` is in scrolled coordinates, so add the current scroll back
+        // to get the full content height. Without it the maximum shrank as the
+        // page scrolled and the lower half of long pages could never be shown.
+        self.max_scroll = (bottom - CONTENT_TOP + self.scroll - CONTENT_H + 24.0).max(0.0);
         if self.scroll > self.max_scroll {
             self.scroll = self.max_scroll;
         }
@@ -2391,28 +2433,12 @@ impl SettingsUi {
             .then(|| rows.iter().position(|(s, _)| *s == self.section))
             .flatten();
         let target_y = active.map(|i| rows[i].1).unwrap_or(-1.0);
-        if target_y >= 0.0 {
-            if self.nav_y < 0.0 {
-                self.nav_y = target_y;
-            } else if (self.nav_y - target_y).abs() > 0.2 {
-                let k = 1.0 - (-self.dt / 0.13).exp();
-                self.nav_y += (target_y - self.nav_y) * k;
-                if (target_y - self.nav_y).abs() < 0.25 {
-                    self.nav_y = target_y;
-                }
-                self.dirty = true;
-            } else {
-                self.nav_y = target_y;
-            }
-        }
-        let nav_target = if target_y >= 0.0 { 1.0 } else { 0.0 };
-        if (self.nav_a - nav_target).abs() > 0.004 {
-            let k = 1.0 - (-self.dt / 0.12).exp();
-            self.nav_a += (nav_target - self.nav_a) * k;
-            if (nav_target - self.nav_a).abs() < 0.004 {
-                self.nav_a = nav_target;
-            }
-            self.dirty = true;
+        self.nav_target = target_y;
+        self.nav_a_target = if target_y >= 0.0 { 1.0 } else { 0.0 };
+        // First paint: put the pill straight on the active row instead of
+        // sliding in from the top. Later moves are eased in `tick`.
+        if target_y >= 0.0 && self.nav_y < 0.0 {
+            self.nav_y = target_y;
         }
         if self.nav_y >= 0.0 && self.nav_a > 0.01 {
             r.fill_rrect(
@@ -4371,7 +4397,7 @@ impl SettingsUi {
         // ---- exclusion list -------------------------------------------------
         let rows = app.settings.excluded_apps.len();
         let list_h = if rows == 0 { 44.0 } else { rows as f32 * 40.0 };
-        let h = 62.0 + list_h + 44.0 + 10.0;
+        let h = 62.0 + list_h + 58.0 + 10.0;
         self.panel(r, p, x, y, w, h);
         let mut cy = self.panel_head(
             r,
@@ -4441,16 +4467,28 @@ impl SettingsUi {
         }
         cy += list_h;
         let bx = x + 20.0;
-        let bw = w - 40.0;
+        let gap = 10.0;
+        let bw = (w - 40.0 - gap) / 2.0;
         self.button(
             r,
             p,
             bx,
-            cy + 6.0,
+            cy + 8.0,
             bw,
-            32.0,
-            "Добавить программу…",
+            34.0,
+            "Выбрать из открытых",
             Hit::PickOpen,
+            false,
+        );
+        self.button(
+            r,
+            p,
+            bx + bw + gap,
+            cy + 8.0,
+            bw,
+            34.0,
+            "Указать файл .exe…",
+            Hit::PickFile,
             false,
         );
         y + h + GAP
@@ -5223,8 +5261,11 @@ impl SettingsUi {
                 Align::Left,
                 if selected { p.text } else { p.muted },
             );
-            // The list is clipped, so hits are registered only inside it.
-            self.hits.push((hit, Rect::new(lx + 8.0, ry, lw - 16.0, 30.0)));
+            // The list is clipped, so hits are registered only for rows that
+            // are fully visible inside it.
+            if ry >= ly && ry + 30.0 <= ly + lh {
+                self.hits.push((hit, Rect::new(lx + 8.0, ry, lw - 16.0, 30.0)));
+            }
         }
         r.pop_round_clip();
         if self.picker_max > 0.5 {

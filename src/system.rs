@@ -3199,6 +3199,64 @@ pub fn pick_shortcuts(hwnd: HWND) -> Option<Vec<String>> {
     }
 }
 
+/// Let the user point at a program's `.exe` and return its process name (the
+/// lower-case file name), so any application can be added to the hide list
+/// even when it is not open right now.
+pub fn pick_app_process(hwnd: HWND) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
+    };
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        if let Ok(options) = dialog.GetOptions() {
+            let _ = dialog.SetOptions(options | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        }
+        let programs_name = wide("Программы");
+        let programs_spec = wide("*.exe");
+        let all_name = wide("Все файлы");
+        let all_spec = wide("*.*");
+        let filters = [
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(programs_name.as_ptr()),
+                pszSpec: PCWSTR(programs_spec.as_ptr()),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: PCWSTR(all_name.as_ptr()),
+                pszSpec: PCWSTR(all_spec.as_ptr()),
+            },
+        ];
+        let _ = dialog.SetFileTypes(&filters);
+        let title = wide("Выберите программу для скрытия острова");
+        let _ = dialog.SetTitle(PCWSTR(title.as_ptr()));
+        if dialog.Show(hwnd).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(name.0 as *const c_void));
+        let file = path
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty())?
+            .to_ascii_lowercase();
+        if file.ends_with(".exe") && file != "mellowbar.exe" {
+            Some(file)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn format_time(seconds: f64) -> String {
     let s = seconds.max(0.0).round() as i64;
     if s >= 3600 {
