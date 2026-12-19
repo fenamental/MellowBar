@@ -798,13 +798,16 @@ fn main() {
                 }
             }
             if want_backdrop && backdrop_ok && !app.hidden && Instant::now() >= next_backdrop {
+                // Video-rate frosted glass (~60 updates/sec). The GDI capture
+                // itself blocks for a few milliseconds, so the 16 ms period is
+                // measured from the start of the capture rather than from its
+                // end; otherwise the effective rate would drop to ~40 fps.
+                let started = Instant::now();
                 refresh_backdrop(&mut renderer, app, win_x, win_y);
-                // Frosted wallpaper does not need a video-rate refresh: a slow
-                // capture keeps the desktop compositor (and any video playing
-                // behind the island) at full speed. The collapsed pill is even
-                // lazier, so an idle island costs almost nothing.
-                let ms = if app.t > 0.01 { 180 } else { 1500 };
-                next_backdrop = Instant::now() + Duration::from_millis(ms);
+                // While the settings window is open the tiny collapsed pill can
+                // refresh at half rate, leaving the CPU to the settings UI.
+                let period = if app.dialog_open { 32 } else { 16 };
+                next_backdrop = started + Duration::from_millis(period);
                 app.dirty = true;
             }
             // Keep the jelly aware of the cursor even while it hovers just
@@ -897,7 +900,16 @@ fn main() {
                 renderer.end();
                 renderer.present_faded_size(hwnd, app.window_w(), app.window_h(), app.fade);
             } else {
-                std::thread::sleep(Duration::from_millis(3));
+                // Sleep until the next backdrop capture when frosted glass is
+                // live, otherwise a short idle poll.
+                let mut nap = Duration::from_millis(3);
+                if want_backdrop && backdrop_ok && !app.hidden {
+                    let until = next_backdrop.saturating_duration_since(Instant::now());
+                    nap = until.min(Duration::from_millis(8));
+                }
+                if !nap.is_zero() {
+                    std::thread::sleep(nap);
+                }
             }
         }
 
@@ -976,7 +988,7 @@ const BACKDROP_FACTOR: f32 = 0.34;
 const BACKDROP_BLUR: f32 = 18.0;
 
 /// Capture the desktop under the island, blur it and hand it to the renderer.
-/// Costs a couple of milliseconds, so it runs ~15 times a second.
+/// Called about 60 times per second while the frosted glass is visible.
 fn refresh_backdrop(r: &mut Renderer, app: &App, win_x: i32, win_y: i32) {
     let scale = r.scale();
     let (px, py, w, h) = backdrop_rect(app, scale);

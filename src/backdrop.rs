@@ -33,9 +33,27 @@ pub fn blur(src: &[u8], stride: usize, w: usize, h: usize, sigma: f32) -> Vec<u8
         }
     }
     let r = ((sigma * 0.9).round() as usize).clamp(0, 96);
-    for plane in &mut planes {
-        for _ in 0..3 {
-            *plane = box_blur(plane, w, h, r);
+    let inv = 1.0 / (2 * r + 1) as f32;
+    let mut planes = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * stride + x * 4;
+            let o = y * w + x;
+            planes[0][o] = src[i] as f32;
+            planes[1][o] = src[i + 1] as f32;
+            planes[2][o] = src[i + 2] as f32;
+        }
+    }
+    if r > 0 {
+        // Reuse one scratch plane for all three channels and all passes: the
+        // old version allocated six temporary buffers per call, which showed
+        // up at 60 fps.
+        let mut tmp = vec![0.0f32; n];
+        for plane in &mut planes {
+            for _ in 0..3 {
+                box_blur_h(plane, &mut tmp, w, h, r, inv);
+                box_blur_v(&tmp, plane, w, h, r, inv);
+            }
         }
     }
     for y in 0..h {
@@ -50,38 +68,39 @@ pub fn blur(src: &[u8], stride: usize, w: usize, h: usize, sigma: f32) -> Vec<u8
     out
 }
 
-/// Three box passes approximate a gaussian blur closely enough and stay O(n).
-/// Edges replicate, so the border does not darken.
-fn box_blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    if r == 0 || w == 0 || h == 0 {
-        return src.to_vec();
-    }
-    let pw = w + 2 * r;
-    let k = (2 * r + 1) as f64;
-    let mut mid = vec![0.0f32; w * h];
-    let mut cum = vec![0.0f64; pw.max(h + 2 * r) + 1];
+/// One horizontal box-blur pass using a sliding window (O(1) per pixel, edges
+/// replicated). `inv` is `1 / (2r + 1)`.
+fn box_blur_h(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, inv: f32) {
     for y in 0..h {
-        let row = &src[y * w..(y + 1) * w];
-        for i in 0..pw {
-            let xi = (i as isize - r as isize).clamp(0, w as isize - 1) as usize;
-            cum[i + 1] = cum[i] + row[xi] as f64;
+        let s = &src[y * w..(y + 1) * w];
+        let d = &mut dst[y * w..(y + 1) * w];
+        let mut sum = (r as f32 + 1.0) * s[0];
+        for k in 1..=r {
+            sum += s[k.min(w - 1)];
         }
         for x in 0..w {
-            mid[y * w + x] = ((cum[x + 2 * r + 1] - cum[x]) / k) as f32;
+            d[x] = sum * inv;
+            let add = s[(x + r + 1).min(w - 1)];
+            let sub = s[x.saturating_sub(r)];
+            sum += add - sub;
         }
     }
-    let ph = h + 2 * r;
-    let mut out = vec![0.0f32; w * h];
+}
+
+/// Vertical box-blur pass, same sliding-window logic as the horizontal one.
+fn box_blur_v(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, inv: f32) {
     for x in 0..w {
-        for i in 0..ph {
-            let yi = (i as isize - r as isize).clamp(0, h as isize - 1) as usize;
-            cum[i + 1] = cum[i] + mid[yi * w + x] as f64;
+        let mut sum = (r as f32 + 1.0) * src[x];
+        for k in 1..=r {
+            sum += src[k.min(h - 1) * w + x];
         }
         for y in 0..h {
-            out[y * w + x] = ((cum[y + 2 * r + 1] - cum[y]) / k) as f32;
+            dst[y * w + x] = sum * inv;
+            let add = src[(y + r + 1).min(h - 1) * w + x];
+            let sub = src[y.saturating_sub(r) * w + x];
+            sum += add - sub;
         }
     }
-    out
 }
 
 /// Colourful stand-in for the desktop, used by the documentation snapshots so

@@ -527,7 +527,10 @@ impl Renderer {
             let ok = if w == dw && h == dh {
                 BitBlt(cap.hdc, 0, 0, dw as i32, dh as i32, screen, x, y, SRCCOPY).is_ok()
             } else {
-                SetStretchBltMode(cap.hdc, HALFTONE);
+                // COLORONCOLOR is a plain nearest-neighbour stretch: the buffer
+                // is blurred right after, so halftone sampling would only cost
+                // time without being visible.
+                SetStretchBltMode(cap.hdc, COLORONCOLOR);
                 let _ = SetBrushOrgEx(cap.hdc, 0, 0, None);
                 StretchBlt(
                     cap.hdc,
