@@ -395,6 +395,13 @@ struct Rect {
     h: f32,
 }
 
+/// The window's frosted glass is visible only while blur is on and the veil is
+/// not fully opaque. Outside of that no desktop capture (and no capture
+/// exclusion) is needed at all.
+fn glass_on(app: &App) -> bool {
+    app.settings.window_blur && app.settings.window_opacity < 100
+}
+
 impl Rect {
     fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
         Self { x, y, w, h }
@@ -433,6 +440,12 @@ pub struct SettingsUi {
     backdrop_ok: bool,
     /// Bumped whenever the captured backdrop changes, part of the frame-cache key.
     backdrop_gen: u32,
+    /// When the periodic desktop capture runs next (fast while busy, slow at rest).
+    next_backdrop: Instant,
+    /// Last pointer/keyboard interaction; keeps the fast refresh alive briefly.
+    activity: Instant,
+    /// Whether the window is currently hidden from screen capture.
+    excluded: bool,
     /// Cached static frame (shadows, frosted glass, sidebar) blitted each frame.
     bg_valid: bool,
     bg_key: u64,
@@ -493,6 +506,9 @@ impl SettingsUi {
             backdrop_dirty: true,
             backdrop_ok: false,
             backdrop_gen: 0,
+            next_backdrop: Instant::now(),
+            activity: Instant::now(),
+            excluded: false,
             bg_valid: false,
             bg_key: 0,
             bg_pixels: Vec::new(),
@@ -603,7 +619,7 @@ impl SettingsUi {
                 Some(&*APP)
             }
         };
-        let blur_on = app.map(|a| a.settings.window_blur).unwrap_or(true);
+        let blur_on = app.map(glass_on).unwrap_or(true);
         if !blur_on {
             r.clear_backdrop();
             self.backdrop_ok = false;
@@ -1047,23 +1063,26 @@ pub fn request(app: &mut App, section: SettingsSection, icon_big: HICON, icon_sm
         ui.toggle_anims.clear();
         ui.slider_anims.clear();
         ui.seg_anims.clear();
-        ui.backdrop_dirty = true;
+        ui.backdrop_dirty = false;
         ui.backdrop_ok = false;
+        ui.next_backdrop = Instant::now() + Duration::from_millis(170);
+        ui.activity = Instant::now();
         ui.dirty = true;
         ui.last = Instant::now();
         ui.next_blink = Instant::now();
 
-        // Let the desktop capture skip this window, so dragging it never
-        // freezes its own reflection into the frosted background.
-        let _ = SetWindowDisplayAffinity(ui.hwnd, WDA_EXCLUDEFROMCAPTURE);
-
-        app.dialog_open = true;
-        app.unfocus_ai();
-        app.set_expanded(false);
-
         // Capture while the HWND is still hidden, then show the finished frame.
+        // The capture exclusion is applied by `tick` as soon as the window is
+        // visible and only while the frosted glass is actually on.
         ui.refresh_backdrop();
         ui.render(app);
+        if glass_on(app) {
+            ui.excluded = true;
+            let _ = SetWindowDisplayAffinity(ui.hwnd, WDA_EXCLUDEFROMCAPTURE);
+        } else {
+            ui.excluded = false;
+            let _ = SetWindowDisplayAffinity(ui.hwnd, WDA_NONE);
+        }
         let _ = ShowWindow(ui.hwnd, SW_SHOW);
         let _ = SetForegroundWindow(ui.hwnd);
         let _ = SetFocus(ui.hwnd);
@@ -1160,11 +1179,20 @@ pub fn tick(app: &mut App) {
         ui.advance_anims();
 
         // ---- desktop capture behind the window --------------------------
+        // The window is hidden from screen capture only while its frosted
+        // glass is visible, so captures see the desktop underneath instead of
+        // the window itself; without blur (or at 100 % density) it is a normal
+        // capture participant again.
+        let want_excl = glass_on(app) && !ui.closing;
+        if want_excl != ui.excluded && !ui.hwnd.0.is_null() {
+            ui.excluded = want_excl;
+            let aff = if want_excl { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+            let _ = SetWindowDisplayAffinity(ui.hwnd, aff);
+        }
         if ui.backdrop_dirty && !ui.closing {
             ui.refresh_backdrop();
             ui.dirty = true;
         }
-
         let diff = ui.scroll_target - ui.scroll;
         if diff.abs() > 0.4 {
             let k = 1.0 - (-ui.dt / 0.07).exp();
@@ -1201,6 +1229,21 @@ pub fn tick(app: &mut App) {
         }
         if matches!(app.update_state, State::Checking | State::Installing) {
             ui.dirty = true;
+        }
+        // Periodic refresh independent of mouse release: fast while dragging,
+        // animating or actively used, lazy at rest. Dragging only moves the
+        // window in `WM_MOUSEMOVE`, so the main loop keeps ticking and this
+        // timer keeps the glass following the desktop live.
+        if glass_on(app) && !ui.closing && now >= ui.next_backdrop {
+            let was_dirty = ui.dirty;
+            ui.refresh_backdrop();
+            ui.dirty = true;
+            let busy = was_dirty
+                || ui.dragging
+                || ui.open_t < 0.999
+                || now.duration_since(ui.activity) < Duration::from_millis(400);
+            let ms = if busy { 170 } else { 1500 };
+            ui.next_backdrop = Instant::now() + Duration::from_millis(ms);
         }
         if ui.dirty {
             let started = Instant::now();
@@ -1269,6 +1312,7 @@ impl SettingsUi {
     }
 
     fn mouse_down(&mut self, app: &mut App, hwnd: HWND, x: f32, y: f32) {
+        self.activity = Instant::now();
         if y < HEADER_H && !self.hit_rect(Hit::Close).map(|r| r.contains(x, y)).unwrap_or(false) {
             self.dragging = true;
             self.search_active = false;
@@ -1351,6 +1395,7 @@ impl SettingsUi {
     }
 
     fn mouse_move(&mut self, app: &mut App, hwnd: HWND, x: f32, y: f32) {
+        self.activity = Instant::now();
         if self.dragging {
             unsafe {
                 let mut pt = POINT::default();
@@ -1389,6 +1434,7 @@ impl SettingsUi {
     }
 
     fn mouse_up(&mut self, app: &mut App, hwnd: HWND, x: f32, y: f32) {
+        self.activity = Instant::now();
         let was_dragging = self.dragging;
         self.dragging = false;
         let hit = self.find(x, y);
@@ -1449,6 +1495,7 @@ impl SettingsUi {
     }
 
     fn wheel(&mut self, app: &mut App, delta: i32, x: f32, y: f32) {
+        self.activity = Instant::now();
         if self.picker.is_some() {
             self.picker_scroll = (self.picker_scroll - delta as f32 / 120.0 * 52.0)
                 .clamp(0.0, self.picker_max);
@@ -1475,6 +1522,7 @@ impl SettingsUi {
     }
 
     fn char(&mut self, app: &mut App, ch: u32) {
+        self.activity = Instant::now();
         if self.search_active {
             match ch {
                 8 => {
@@ -1525,6 +1573,7 @@ impl SettingsUi {
     }
 
     fn key(&mut self, app: &mut App, key: u16, ctrl: bool, shift: bool) {
+        self.activity = Instant::now();
         const VK_ESCAPE: u16 = 0x1B;
         const VK_RETURN: u16 = 0x0D;
         const VK_LEFT: u16 = 0x25;
@@ -1703,8 +1752,17 @@ impl SettingsUi {
                 app.settings.close_delay_ms = ms.min(2000);
             }
             Slider::WindowOpacity => {
+                let old = app.settings.window_opacity;
                 let pct = (55.0 + f * 45.0).round() as u32;
-                app.settings.window_opacity = pct.clamp(55, 100);
+                let new = pct.clamp(55, 100);
+                app.settings.window_opacity = new;
+                // Crossing 100 % turns the frosted glass on or off, which also
+                // toggles the capture exclusion; only then is a new capture
+                // needed. Below 100 % the cached backdrop is reused and only
+                // the veil opacity changes.
+                if (old < 100) != (new < 100) {
+                    self.backdrop_dirty = true;
+                }
                 self.dirty = true;
             }
         }
