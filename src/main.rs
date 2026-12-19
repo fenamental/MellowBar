@@ -7,6 +7,7 @@ mod appicon;
 mod backdrop;
 mod discord;
 mod drag;
+mod dup;
 mod icons;
 mod media;
 mod render;
@@ -720,6 +721,11 @@ fn main() {
         let mut backdrop_excl = false;
         let mut backdrop_ok = true;
         let mut next_backdrop = Instant::now();
+        // DXGI desktop duplication is the fast path (GPU frame, ~0.25 ms);
+        // GDI capture stays as a fallback if duplication is unavailable.
+        let mut duplicator: Option<dup::DesktopDuplicator> = None;
+        let mut dup_retry = Instant::now();
+        let mut cap_buf: Vec<u8> = Vec::new();
         'outer: loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
@@ -792,23 +798,51 @@ fn main() {
                 backdrop_ok = SetWindowDisplayAffinity(hwnd, aff).is_ok();
                 backdrop_excl = want_backdrop;
                 renderer.clear_backdrop();
+                if !want_backdrop {
+                    duplicator = None;
+                } else if let Some(d) = duplicator.as_mut() {
+                    // Drop any frame composed before the exclusion applied.
+                    d.drain();
+                }
                 app.dirty = true;
                 if want_backdrop && !backdrop_ok {
                     render::log("backdrop: capture exclusion unavailable");
                 }
             }
             if want_backdrop && backdrop_ok && !app.hidden && Instant::now() >= next_backdrop {
-                // Video-rate frosted glass (~60 updates/sec). The GDI capture
-                // itself blocks for a few milliseconds, so the 16 ms period is
-                // measured from the start of the capture rather than from its
-                // end; otherwise the effective rate would drop to ~40 fps.
+                // Video-rate frosted glass. With DXGI duplication the poll is
+                // cheap and only produces work when the desktop actually
+                // changed; the GDI fallback is rate-limited so it cannot peg
+                // the main loop.
                 let started = Instant::now();
-                refresh_backdrop(&mut renderer, app, win_x, win_y);
-                // While the settings window is open the tiny collapsed pill can
-                // refresh at half rate, leaving the CPU to the settings UI.
-                let period = if app.dialog_open { 32 } else { 16 };
+                if duplicator.is_none() && Instant::now() >= dup_retry {
+                    duplicator = dup::DesktopDuplicator::new_at(screen_w / 2, 100);
+                    if duplicator.is_none() {
+                        dup_retry = Instant::now() + Duration::from_millis(800);
+                    } else if backdrop_excl {
+                        duplicator.as_mut().unwrap().drain();
+                    }
+                }
+                let changed = refresh_backdrop(
+                    &mut renderer,
+                    app,
+                    win_x,
+                    win_y,
+                    &mut duplicator,
+                    &mut cap_buf,
+                    &mut dup_retry,
+                );
+                if changed {
+                    app.dirty = true;
+                }
+                let period = if app.dialog_open {
+                    32
+                } else if duplicator.is_some() {
+                    16
+                } else {
+                    40
+                };
                 next_backdrop = started + Duration::from_millis(period);
-                app.dirty = true;
             }
             // Keep the jelly aware of the cursor even while it hovers just
             // outside the opaque pixels (where Windows sends us no messages).
@@ -900,12 +934,12 @@ fn main() {
                 renderer.end();
                 renderer.present_faded_size(hwnd, app.window_w(), app.window_h(), app.fade);
             } else {
-                // Sleep until the next backdrop capture when frosted glass is
+                // Sleep until the next backdrop poll when frosted glass is
                 // live, otherwise a short idle poll.
                 let mut nap = Duration::from_millis(3);
                 if want_backdrop && backdrop_ok && !app.hidden {
                     let until = next_backdrop.saturating_duration_since(Instant::now());
-                    nap = until.min(Duration::from_millis(8));
+                    nap = until.min(Duration::from_millis(3));
                 }
                 if !nap.is_zero() {
                     std::thread::sleep(nap);
@@ -988,23 +1022,51 @@ const BACKDROP_FACTOR: f32 = 0.34;
 const BACKDROP_BLUR: f32 = 18.0;
 
 /// Capture the desktop under the island, blur it and hand it to the renderer.
-/// Called about 60 times per second while the frosted glass is visible.
-fn refresh_backdrop(r: &mut Renderer, app: &App, win_x: i32, win_y: i32) {
+/// Returns true only when a new backdrop was produced, so an unchanged desktop
+/// does not trigger a needless redraw.
+fn refresh_backdrop(
+    r: &mut Renderer,
+    app: &App,
+    win_x: i32,
+    win_y: i32,
+    duplicator: &mut Option<dup::DesktopDuplicator>,
+    buf: &mut Vec<u8>,
+    dup_retry: &mut Instant,
+) -> bool {
     let scale = r.scale();
     let (px, py, w, h) = backdrop_rect(app, scale);
     if w < 8 || h < 8 {
-        return;
+        return false;
     }
     let cw = ((w as f32 * BACKDROP_FACTOR).round() as u32).max(8);
     let ch = ((h as f32 * BACKDROP_FACTOR).round() as u32).max(8);
     let sx = win_x + (px * scale).round() as i32;
     let sy = win_y + (py * scale).round() as i32;
-    let Some((src, stride)) = r.capture_scaled(sx, sy, w, h, cw, ch) else {
-        return;
-    };
     let sigma = BACKDROP_BLUR * scale * BACKDROP_FACTOR;
+
+    if let Some(d) = duplicator.as_mut() {
+        match d.capture_scaled(sx, sy, w, h, cw, ch, buf) {
+            dup::Capture::Frame => {
+                let img = backdrop::blur(buf, cw as usize * 4, cw as usize, ch as usize, sigma);
+                r.set_backdrop(&img, cw, ch);
+                return true;
+            }
+            dup::Capture::NoChange => return false,
+            dup::Capture::Lost => {
+                *duplicator = None;
+                *dup_retry = Instant::now() + Duration::from_millis(600);
+            }
+        }
+    }
+
+    // GDI fallback: works everywhere but blocks for several milliseconds per
+    // call, so the caller polls it at a lower rate.
+    let Some((src, stride)) = r.capture_scaled(sx, sy, w, h, cw, ch) else {
+        return false;
+    };
     let img = backdrop::blur(src, stride, cw as usize, ch as usize, sigma);
     r.set_backdrop(&img, cw, ch);
+    true
 }
 
 /// The same blurred backdrop over a synthetic desktop, for the documentation
