@@ -371,14 +371,14 @@ fn palette_for(light: bool, accent: Color) -> Pal {
         }
     } else {
         Pal {
-            bg0: Color::rgb(0x14141A),
-            bg1: Color::rgb(0x0A0A0D),
-            side: Color::rgba(0xFFFFFF, 0.014),
-            card: Color::rgba(0xFFFFFF, 0.038),
-            line: Color::rgba(0xFFFFFF, 0.072),
-            text: Color::rgb(0xF7F7FA),
-            muted: Color::rgba(0xFFFFFF, 0.58),
-            dim: Color::rgba(0xFFFFFF, 0.34),
+            bg0: Color::rgb(0x232325),
+            bg1: Color::rgb(0x18181A),
+            side: Color::rgba(0xFFFFFF, 0.018),
+            card: Color::rgba(0xFFFFFF, 0.045),
+            line: Color::rgba(0xFFFFFF, 0.082),
+            text: Color::rgb(0xF4F4F6),
+            muted: Color::rgba(0xFFFFFF, 0.60),
+            dim: Color::rgba(0xFFFFFF, 0.36),
             light: false,
             accent,
             accent_text,
@@ -3827,33 +3827,33 @@ impl SettingsUi {
             sh,
             13.0,
             &[
-                (0.0, Color::rgb(0x1A2440)),
-                (0.55, Color::rgb(0x101528)),
-                (1.0, Color::rgb(0x080A11)),
+                (0.0, Color::rgb(0x2C2C2F)),
+                (0.55, Color::rgb(0x202022)),
+                (1.0, Color::rgb(0x151517)),
             ],
         );
         r.push_axis_clip(sx, sy, sw, sh);
-        // Soft wallpaper lights, so the frosted island has something to blur.
+        // Soft neutral desktop lights, so the frosted island has something to blur.
         r.fill_ellipse(
             sx + sw * 0.24,
             sy + sh * 0.36,
             sw * 0.20,
             sh * 0.40,
-            p.accent.with_a(0.18),
+            Color::rgba(0xFFFFFF, 0.055),
         );
         r.fill_ellipse(
             sx + sw * 0.82,
             sy + sh * 0.74,
             sw * 0.16,
             sh * 0.30,
-            Color::rgba(0x7A6CFF, 0.12),
+            Color::rgba(0xB4B4BC, 0.05),
         );
         r.fill_ellipse(
             sx + sw * 0.56,
             sy + sh * 0.92,
             sw * 0.30,
             sh * 0.26,
-            Color::rgba(0x2CC7FF, 0.07),
+            Color::rgba(0xFFFFFF, 0.03),
         );
         // A dim faux window makes the island read as a desktop overlay.
         let wx = sx + sw * 0.055;

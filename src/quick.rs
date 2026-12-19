@@ -18,7 +18,10 @@ use windows::Win32::Graphics::Gdi::{ScreenToClient, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ActivateKeyboardLayout, GetKeyboardLayout, GetKeyState, SetFocus,
+    ACTIVATE_KEYBOARD_LAYOUT_FLAGS, HKL, VK_CONTROL, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{App, SettingsSection};
@@ -497,6 +500,12 @@ struct Quick {
     file_count: Arc<AtomicUsize>,
     index_started: bool,
     icons: (HICON, HICON),
+    /// Alt+Shift / Ctrl+Shift language switch: remember the layout before the
+    /// combo and check shortly after key release whether the system switched
+    /// it; if not, switch it ourselves.
+    lang_pending: bool,
+    lang_before: usize,
+    lang_at: Instant,
 }
 
 static mut QUIK: *mut Quick = null_mut();
@@ -558,6 +567,9 @@ impl Quick {
             file_count: Arc::new(AtomicUsize::new(0)),
             index_started: false,
             icons: (HICON(null_mut()), HICON(null_mut())),
+            lang_pending: false,
+            lang_before: 0,
+            lang_at: Instant::now(),
         }
     }
 
@@ -788,8 +800,8 @@ impl Quick {
     }
 
     fn draw(&mut self, r: &mut Renderer, app: &App) {
-        let accent = Color::rgb(app.settings.accent_color);
-        let text = Color::rgb(0xF2F2F5);
+        let accent = Color::rgba(0xFFFFFF, 0.78);
+        let text = Color::rgb(0xF2F2F4);
         let muted = Color::rgba(0xFFFFFF, 0.58);
         let dim = Color::rgba(0xFFFFFF, 0.36);
         let line = Color::rgba(0xFFFFFF, 0.08);
@@ -814,9 +826,9 @@ impl Quick {
             CARD_H,
             18.0,
             &[
-                (0.0, Color::rgb(0x20202A)),
-                (0.55, Color::rgb(0x17171E)),
-                (1.0, Color::rgb(0x111116)),
+                (0.0, Color::rgb(0x272729)),
+                (0.55, Color::rgb(0x1D1D1F)),
+                (1.0, Color::rgb(0x151517)),
             ],
         );
         r.fill_rrect_vgradient(
@@ -825,7 +837,7 @@ impl Quick {
             CARD_W - 2.0,
             120.0,
             17.0,
-            &[(0.0, accent.with_a(0.07)), (1.0, accent.with_a(0.0))],
+            &[(0.0, Color::rgba(0xFFFFFF, 0.045)), (1.0, Color::rgba(0xFFFFFF, 0.0))],
         );
         r.stroke_rrect(
             MARGIN + 0.5,
@@ -962,7 +974,7 @@ impl Quick {
                         row_w,
                         ROW_H - 4.0,
                         10.0,
-                        accent.with_a(0.16),
+                        Color::rgba(0xFFFFFF, 0.085),
                     );
                     r.stroke_rrect(
                         row_x + 0.5,
@@ -971,7 +983,7 @@ impl Quick {
                         ROW_H - 5.0,
                         9.5,
                         1.0,
-                        accent.with_a(0.34),
+                        Color::rgba(0xFFFFFF, 0.14),
                         false,
                     );
                 } else if hovered {
@@ -981,7 +993,7 @@ impl Quick {
                         row_w,
                         ROW_H - 4.0,
                         10.0,
-                        Color::rgba(0xFFFFFF, 0.05),
+                        Color::rgba(0xFFFFFF, 0.045),
                     );
                 }
                 // Badge.
@@ -989,9 +1001,9 @@ impl Quick {
                 let by = vy + 8.0;
                 let bs = 30.0;
                 let (badge_bg, badge_fg) = match row.kind {
-                    Kind::Command => (accent.with_a(0.20), accent),
-                    Kind::App => (Color::rgba(0xFFFFFF, 0.10), text),
-                    Kind::File => (Color::rgba(0x7A6CFF, 0.18), Color::rgb(0xC9C2FF)),
+                    Kind::Command => (Color::rgba(0xFFFFFF, 0.13), text),
+                    Kind::App => (Color::rgba(0xFFFFFF, 0.09), Color::rgba(0xFFFFFF, 0.92)),
+                    Kind::File => (Color::rgba(0xFFFFFF, 0.065), Color::rgba(0xFFFFFF, 0.72)),
                 };
                 r.fill_rrect(bx, by, bs, bs, 9.0, badge_bg);
                 let letter = row
@@ -1123,6 +1135,31 @@ fn pointer(l: LPARAM, scale: f32) -> (f32, f32) {
     (x, y)
 }
 
+/// Set the calling thread's keyboard layout to the one the user was typing in
+/// before the palette opened.
+unsafe fn inherit_layout(hkl: HKL) {
+    if !hkl.0.is_null() {
+        let _ = ActivateKeyboardLayout(hkl, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0));
+    }
+}
+
+/// Switch to the next installed keyboard layout.
+unsafe fn cycle_layout() {
+    let cur = GetKeyboardLayout(0);
+    let n = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList(None);
+    if n <= 1 {
+        return;
+    }
+    let mut list: Vec<HKL> = (0..n).map(|_| HKL(null_mut())).collect();
+    let got = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList(Some(&mut list));
+    if got <= 1 {
+        return;
+    }
+    let idx = list.iter().position(|h| h.0 == cur.0).unwrap_or(0);
+    let next = list[(idx + 1) % list.len()];
+    let _ = ActivateKeyboardLayout(next, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0));
+}
+
 impl Quick {
     fn hit_row(&self, x: f32, y: f32) -> Option<usize> {
         self.row_hits
@@ -1156,6 +1193,7 @@ unsafe extern "system" fn quick_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
             q.close();
             LRESULT(0)
         }
+        WM_INPUTLANGCHANGE => DefWindowProcW(hwnd, msg, w, l),
         WM_KILLFOCUS | WM_ACTIVATE if msg == WM_KILLFOCUS || (w.0 & 0xFFFF) == 0 => {
             if q.open {
                 q.close();
@@ -1182,21 +1220,39 @@ unsafe extern "system" fn quick_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             if Q_APP.is_null() {
                 return LRESULT(0);
             }
             let app = &mut *Q_APP;
             let key = w.0 as u16;
-            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
-            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
-            match key {
+            let alt_down = GetKeyState(0x12) < 0;
+            let shift_down = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            let ctrl = ctrl_down;
+            let shift = shift_down;
+            // Language switch combo: let the system try first, but remember
+            // the combo so the tick can switch the layout if the system did
+            // not (custom windows often miss the shell hotkey).
+            let lang_combo = (matches!(key, 0x10 | 0x12) && alt_down && shift_down)
+                || (matches!(key, 0x10 | 0x11) && ctrl_down && shift_down);
+            if lang_combo {
+                q.lang_pending = true;
+                q.lang_before = GetKeyboardLayout(0).0 as usize;
+                q.lang_at = Instant::now() + Duration::from_millis(140);
+                return LRESULT(0);
+            }
+            // Modifier keys, Shift, Alt, Space fall through to DefWindowProc so
+            // the system language-switch hotkeys (Win+Space) keep working.
+            let handled = match key {
                 0x1B => {
                     q.close();
+                    true
                 }
                 0x0D => {
                     let reveal = ctrl || shift;
                     q.launch(app, q.sel, reveal);
+                    true
                 }
                 0x26 => {
                     if !q.rows.is_empty() {
@@ -1208,6 +1264,7 @@ unsafe extern "system" fn quick_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                         q.clamp_selection();
                         q.dirty = true;
                     }
+                    true
                 }
                 0x28 => {
                     if !q.rows.is_empty() {
@@ -1215,11 +1272,13 @@ unsafe extern "system" fn quick_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                         q.clamp_selection();
                         q.dirty = true;
                     }
+                    true
                 }
                 0x21 => {
                     q.sel = q.sel.saturating_sub(VISIBLE_ROWS);
                     q.clamp_selection();
                     q.dirty = true;
+                    true
                 }
                 0x22 => {
                     if !q.rows.is_empty() {
@@ -1227,16 +1286,34 @@ unsafe extern "system" fn quick_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
                     }
                     q.clamp_selection();
                     q.dirty = true;
+                    true
                 }
                 0x56 if ctrl => {
                     if let Some(t) = system::read_clipboard_text(hwnd) {
                         let clean: String = t.chars().filter(|c| *c != '\r' && *c != '\n').collect();
                         q.set_query(app, clean);
                     }
+                    true
                 }
-                _ => {}
+                _ => false,
+            };
+            if handled {
+                LRESULT(0)
+            } else {
+                // Modifier keys and everything unhandled (including Alt+Shift /
+                // Ctrl+Shift / Win+Space) goes to the default proc, so the
+                // system language-switch hotkeys keep working.
+                DefWindowProcW(hwnd, msg, w, l)
             }
-            LRESULT(0)
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            let key = w.0 as u16;
+            if matches!(key, 0x10 | 0x11 | 0x12) && q.lang_pending {
+                // Wait briefly after releasing the modifiers so the system
+                // switch (if any) lands before we decide to switch ourselves.
+                q.lang_at = Instant::now() + Duration::from_millis(25);
+            }
+            DefWindowProcW(hwnd, msg, w, l)
         }
         WM_MOUSEMOVE => {
             let (x, y) = pointer(l, q.scale);
@@ -1337,6 +1414,17 @@ pub fn open(app: &mut App) {
         if q.apps.is_empty() {
             q.apps = scan_apps();
         }
+        // Inherit the keyboard layout of the window the user came from, so
+        // typing in the palette starts in the same language.
+        let prev_layout = {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() || fg == q.hwnd {
+                HKL(null_mut())
+            } else {
+                let tid = GetWindowThreadProcessId(fg, None);
+                GetKeyboardLayout(tid)
+            }
+        };
         if !q.index_started {
             q.index_started = true;
             start_file_index(
@@ -1352,6 +1440,7 @@ pub fn open(app: &mut App) {
         q.next_blink = Instant::now();
         q.next_index_poll = Instant::now();
         q.query.clear();
+        q.lang_pending = false;
         q.sel = 0;
         q.scroll = 0;
         q.hover = None;
@@ -1369,6 +1458,7 @@ pub fn open(app: &mut App) {
         let _ = SetForegroundWindow(q.hwnd);
         let _ = SetFocus(q.hwnd);
         let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        inherit_layout(prev_layout);
         q.activity();
     }
 }
@@ -1403,6 +1493,13 @@ pub fn tick(app: &mut App) {
         let now = Instant::now();
         q.dt = now.duration_since(q.last).as_secs_f32().clamp(0.0, 0.1);
         q.last = now;
+        if q.lang_pending && now >= q.lang_at {
+            q.lang_pending = false;
+            let cur = GetKeyboardLayout(0).0 as usize;
+            if cur == q.lang_before {
+                cycle_layout();
+            }
+        }
         let target = if q.closing { 0.0 } else { 1.0 };
         if (q.open_t - target).abs() > 0.0005 {
             let k = 1.0 - (-q.dt / 0.075).exp();
