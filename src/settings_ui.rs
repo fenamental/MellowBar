@@ -357,8 +357,8 @@ fn palette_for(light: bool, accent: Color) -> Pal {
     };
     if light {
         Pal {
-            bg0: Color::rgb(0xFBFBFD),
-            bg1: Color::rgb(0xEFF0F5),
+            bg0: Color::rgb(0xF2F2F4),
+            bg1: Color::rgb(0xF2F2F4),
             side: Color::rgba(0x000000, 0.022),
             card: Color::rgba(0xFFFFFF, 0.72),
             line: Color::rgba(0x000000, 0.085),
@@ -371,8 +371,8 @@ fn palette_for(light: bool, accent: Color) -> Pal {
         }
     } else {
         Pal {
-            bg0: Color::rgb(0x232325),
-            bg1: Color::rgb(0x18181A),
+            bg0: Color::rgb(0x1D1D1F),
+            bg1: Color::rgb(0x1D1D1F),
             side: Color::rgba(0xFFFFFF, 0.018),
             card: Color::rgba(0xFFFFFF, 0.045),
             line: Color::rgba(0xFFFFFF, 0.082),
@@ -2470,25 +2470,10 @@ impl SettingsUi {
                 H,
                 1.0,
             );
-        let top = if frosted { p.bg0.with_a(veil) } else { p.bg0 };
-        let bottom = if frosted { p.bg1.with_a(veil) } else { p.bg1 };
-        r.fill_rrect_vgradient(
-            MARGIN,
-            MARGIN,
-            CARD_W,
-            CARD_H,
-            20.0,
-            &[(0.0, top), (1.0, bottom)],
-        );
-        // A glass highlight under the top edge gives the panel depth.
-        r.fill_rrect_vgradient(
-            MARGIN + 1.0,
-            MARGIN + 1.0,
-            CARD_W - 2.0,
-            140.0,
-            19.0,
-            &[(0.0, p.ov(0.035)), (1.0, p.ov(0.0))],
-        );
+        // Flat, single-colour panel: over the frosted desktop the veil just
+        // tints the blur with the same solid colour at `veil` alpha.
+        let panel = if frosted { p.bg0.with_a(veil) } else { p.bg0 };
+        r.fill_rrect(MARGIN, MARGIN, CARD_W, CARD_H, 20.0, panel);
         // Sidebar: square at the top, rounded at the card's bottom-left corner.
         r.fill_rrect_corners(
             MARGIN,
@@ -2533,25 +2518,7 @@ impl SettingsUi {
         let mx = MARGIN + 20.0;
         let my = MARGIN + 15.0;
         let tile = 38.0;
-        r.fill_rrect_vgradient(
-            mx,
-            my,
-            tile,
-            tile,
-            11.0,
-            &[
-                (0.0, Color::rgb(0x2C2C36)),
-                (1.0, Color::rgb(0x101014)),
-            ],
-        );
-        r.fill_rrect_vgradient(
-            mx,
-            my,
-            tile,
-            tile * 0.55,
-            11.0,
-            &[(0.0, Color::rgba(0xFFFFFF, 0.10)), (1.0, Color::rgba(0xFFFFFF, 0.0))],
-        );
+        r.fill_rrect(mx, my, tile, tile, 11.0, Color::rgb(0x262628));
         r.stroke_rrect(
             mx + 0.5,
             my + 0.5,
@@ -3817,62 +3784,9 @@ impl SettingsUi {
         let sy = y + 58.0;
         let sw = w - 32.0;
         let sh = 236.0;
-        // Rounded stage painted as a rounded gradient, then plain rectangular
-        // clipping for the lights and the island: no layer is needed, and the
-        // lights are kept clear of the rounded corners.
-        r.fill_rrect_vgradient(
-            sx,
-            sy,
-            sw,
-            sh,
-            13.0,
-            &[
-                (0.0, Color::rgb(0x2C2C2F)),
-                (0.55, Color::rgb(0x202022)),
-                (1.0, Color::rgb(0x151517)),
-            ],
-        );
+        // Flat single-colour stage: no gradients, no blobs.
+        r.fill_rrect(sx, sy, sw, sh, 13.0, Color::rgb(0x202023));
         r.push_axis_clip(sx, sy, sw, sh);
-        // Soft neutral desktop lights, so the frosted island has something to blur.
-        r.fill_ellipse(
-            sx + sw * 0.24,
-            sy + sh * 0.36,
-            sw * 0.20,
-            sh * 0.40,
-            Color::rgba(0xFFFFFF, 0.055),
-        );
-        r.fill_ellipse(
-            sx + sw * 0.82,
-            sy + sh * 0.74,
-            sw * 0.16,
-            sh * 0.30,
-            Color::rgba(0xB4B4BC, 0.05),
-        );
-        r.fill_ellipse(
-            sx + sw * 0.56,
-            sy + sh * 0.92,
-            sw * 0.30,
-            sh * 0.26,
-            Color::rgba(0xFFFFFF, 0.03),
-        );
-        // A dim faux window makes the island read as a desktop overlay.
-        let wx = sx + sw * 0.055;
-        let wy = sy + sh * 0.56;
-        let ww = sw * 0.36;
-        let wh = sh * 0.40;
-        r.fill_rrect(wx, wy, ww, wh, 8.0, Color::rgba(0xFFFFFF, 0.055));
-        r.fill_rrect(wx, wy, ww, 18.0, 8.0, Color::rgba(0xFFFFFF, 0.04));
-        for i in 0..3 {
-            r.fill_circle(
-                wx + 10.0 + i as f32 * 7.0,
-                wy + 9.0,
-                2.2,
-                Color::rgba(0xFFFFFF, 0.18),
-            );
-        }
-        r.fill_rrect(wx + 12.0, wy + 28.0, ww * 0.50, 4.0, 2.0, Color::rgba(0xFFFFFF, 0.16));
-        r.fill_rrect(wx + 12.0, wy + 40.0, ww * 0.72, 4.0, 2.0, Color::rgba(0xFFFFFF, 0.09));
-        r.fill_rrect(wx + 12.0, wy + 52.0, ww * 0.40, 4.0, 2.0, Color::rgba(0xFFFFFF, 0.07));
 
         // ---- the real island ------------------------------------------------
         let saved_t = app.t;
@@ -5341,26 +5255,7 @@ impl SettingsUi {
         let tx = x + 42.0;
         let ty = y + 40.0;
         let tile = 88.0;
-        r.fill_ellipse(tx + tile * 0.5, ty + tile * 0.5, 62.0, 48.0, p.accent.with_a(0.13));
-        r.fill_rrect_vgradient(
-            tx,
-            ty,
-            tile,
-            tile,
-            24.0,
-            &[
-                (0.0, Color::rgb(0x2C2C36)),
-                (1.0, Color::rgb(0x0E0E12)),
-            ],
-        );
-        r.fill_rrect_vgradient(
-            tx,
-            ty,
-            tile,
-            tile * 0.55,
-            24.0,
-            &[(0.0, Color::rgba(0xFFFFFF, 0.10)), (1.0, Color::rgba(0xFFFFFF, 0.0))],
-        );
+        r.fill_rrect(tx, ty, tile, tile, 24.0, Color::rgb(0x262628));
         r.stroke_rrect(
             tx + 0.5,
             ty + 0.5,

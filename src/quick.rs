@@ -19,7 +19,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ActivateKeyboardLayout, GetKeyboardLayout, GetKeyState, SetFocus,
+    ActivateKeyboardLayout, GetAsyncKeyState, GetKeyboardLayout, GetKeyState, SetFocus,
     ACTIVATE_KEYBOARD_LAYOUT_FLAGS, HKL, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -230,6 +230,17 @@ impl Command {
             Command::Github => "Репозиторий проекта в браузере",
         }
     }
+    fn command_icon(cmd: Command) -> Option<String> {
+        match cmd {
+            Command::Settings | Command::ToggleBlur => std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string()),
+            Command::Downloads => std::env::var("USERPROFILE")
+                .ok()
+                .map(|p| format!("{p}\\Downloads")),
+            Command::Github => None,
+        }
+    }
     fn keys(self) -> &'static str {
         match self {
             Command::Settings => "settings настройки параметры",
@@ -251,7 +262,7 @@ impl Kind {
     fn label(self) -> &'static str {
         match self {
             Kind::App => "Приложение",
-            Kind::File => "Файл",
+            Kind::File => "Программа",
             Kind::Command => "Команда",
         }
     }
@@ -262,7 +273,18 @@ struct Row {
     title: String,
     sub: String,
     kind: Kind,
+    /// File system path whose real shell icon should be shown.
+    icon: Option<String>,
     action: Action,
+}
+
+fn display_program_name(name: &str) -> String {
+    let low = name.to_ascii_lowercase();
+    if (low.ends_with(".exe") || low.ends_with(".lnk")) && name.len() > 4 {
+        name[..name.len() - 4].to_string()
+    } else {
+        name.to_string()
+    }
 }
 
 fn skip_app_name(name: &str) -> bool {
@@ -367,6 +389,44 @@ fn scan_apps() -> Vec<AppEntry> {
             add(name, path.trim_matches('"').to_string(), &mut out, &mut seen);
         }
     }
+    // Built-in Windows tools: they live in system folders that the file index
+    // skips, so add them explicitly.
+    let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let mut system: Vec<(String, String)> = vec![
+        ("Командная строка".into(), format!("{sysroot}\\System32\\cmd.exe")),
+        ("PowerShell".into(), format!("{sysroot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")),
+        ("Проводник".into(), format!("{sysroot}\\explorer.exe")),
+        ("Панель управления".into(), format!("{sysroot}\\System32\\control.exe")),
+        ("Редактор реестра".into(), format!("{sysroot}\\regedit.exe")),
+        ("Диспетчер задач".into(), format!("{sysroot}\\System32\\taskmgr.exe")),
+        ("Блокнот".into(), format!("{sysroot}\\System32\\notepad.exe")),
+        ("Калькулятор".into(), format!("{sysroot}\\System32\\calc.exe")),
+        ("Paint".into(), format!("{sysroot}\\System32\\mspaint.exe")),
+        ("Монитор ресурсов".into(), format!("{sysroot}\\System32\\resmon.exe")),
+        ("Службы".into(), format!("{sysroot}\\System32\\services.msc")),
+        ("Диспетчер устройств".into(), format!("{sysroot}\\System32\\devmgmt.msc")),
+        ("Управление компьютером".into(), format!("{sysroot}\\System32\\compmgmt.msc")),
+        ("Просмотр событий".into(), format!("{sysroot}\\System32\\eventvwr.msc")),
+        ("Параметры".into(), "ms-settings:".into()),
+    ];
+    let pwsh = format!(
+        "{}\\PowerShell\\7\\pwsh.exe",
+        std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".to_string())
+    );
+    if Path::new(&pwsh).exists() {
+        system.push(("PowerShell 7".into(), pwsh));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let wt = format!("{profile}\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe");
+        if Path::new(&wt).exists() {
+            system.push(("Терминал".into(), wt));
+        }
+    }
+    for (name, path) in system {
+        if path.starts_with("ms-settings:") || Path::new(&path).exists() {
+            add(name, path, &mut out, &mut seen);
+        }
+    }
     out.sort_by(|a, b| a.name_lower.cmp(&b.name_lower));
     out
 }
@@ -374,8 +434,6 @@ fn scan_apps() -> Vec<AppEntry> {
 const SKIP_DIRS: &[&str] = &[
     "windows",
     "winsxs",
-    "program files",
-    "program files (x86)",
     "programdata",
     "appdata",
     "$recycle.bin",
@@ -428,8 +486,26 @@ fn walk_files(dir: &Path, depth: usize, out: &mut Vec<FileEntry>, count: &Atomic
             }
             subdirs.push(path);
         } else if ft.is_file() {
-            if name.starts_with('~') || name.starts_with('$') || name.starts_with('.') {
+            // Only programs and shortcuts belong in the launcher.
+            let low = name.to_ascii_lowercase();
+            let is_exe = low.ends_with(".exe");
+            let is_lnk = low.ends_with(".lnk");
+            if !is_exe && !is_lnk {
                 continue;
+            }
+            if name.starts_with('~')
+                || name.starts_with('$')
+                || name.starts_with('.')
+                || low.starts_with("unins")
+                || low.contains("setup")
+                || low.contains("vcredist")
+                || low.contains("crash")
+                || low.contains("updater")
+            {
+                continue;
+            }
+            if is_lnk && path.to_string_lossy().to_lowercase().contains("\\start menu\\") {
+                continue; // already listed as an application
             }
             if name.len() > 160 {
                 continue;
@@ -506,6 +582,11 @@ struct Quick {
     lang_pending: bool,
     lang_before: usize,
     lang_at: Instant,
+    /// Previous state of the left mouse button for outside-click dismissal.
+    lbtn_down: bool,
+    /// Whether showing the palette actually took the foreground (then losing
+    /// it to another window means the user clicked elsewhere).
+    has_fg: bool,
 }
 
 static mut QUIK: *mut Quick = null_mut();
@@ -570,6 +651,8 @@ impl Quick {
             lang_pending: false,
             lang_before: 0,
             lang_at: Instant::now(),
+            lbtn_down: false,
+            has_fg: false,
         }
     }
 
@@ -623,6 +706,7 @@ impl Quick {
                     title: cmd.title(app).to_string(),
                     sub: cmd.desc().to_string(),
                     kind: Kind::Command,
+                    icon: Command::command_icon(cmd),
                     action: Action::Command(cmd),
                 });
             }
@@ -631,6 +715,7 @@ impl Quick {
                     title: a.name.clone(),
                     sub: a.path.clone(),
                     kind: Kind::App,
+                    icon: Some(a.path.clone()),
                     action: Action::Open(a.path.clone()),
                 });
             }
@@ -673,6 +758,7 @@ impl Quick {
                             title: cmd.title(app).to_string(),
                             sub: cmd.desc().to_string(),
                             kind: Kind::Command,
+                            icon: Command::command_icon(cmd),
                             action: Action::Command(cmd),
                         },
                     ));
@@ -686,23 +772,29 @@ impl Quick {
                             title: a.name.clone(),
                             sub: a.path.clone(),
                             kind: Kind::App,
+                            icon: Some(a.path.clone()),
                             action: Action::Open(a.path.clone()),
                         },
                     ));
                 }
             }
+            let app_paths: HashSet<String> =
+                self.apps.iter().map(|a| a.path.to_lowercase()).collect();
             let mut file_hits: Vec<(i32, String, String)> = Vec::new();
             if q.chars().count() >= 2 {
                 if let Ok(guard) = self.files.try_lock() {
                     let mut weak: Vec<(i32, String, String)> = Vec::new();
                     for f in &guard.files {
                         if let Some(s) = score(&f.name_lower) {
-                            let name = f
+                            if app_paths.contains(&f.path.to_lowercase()) {
+                                continue;
+                            }
+                            let raw = f
                                 .path
                                 .rsplit(['\\', '/'])
                                 .next()
-                                .unwrap_or(&f.path)
-                                .to_string();
+                                .unwrap_or(&f.path);
+                            let name = display_program_name(raw);
                             if s >= 85 {
                                 if file_hits.len() < 90 {
                                     file_hits.push((s, name, f.path.clone()));
@@ -724,6 +816,7 @@ impl Quick {
                         title: name,
                         sub: path.clone(),
                         kind: Kind::File,
+                        icon: Some(path.clone()),
                         action: Action::Open(path),
                     },
                 ));
@@ -819,26 +912,8 @@ impl Quick {
                 Color::rgba(0x000000, a),
             );
         }
-        r.fill_rrect_vgradient(
-            MARGIN,
-            MARGIN,
-            CARD_W,
-            CARD_H,
-            18.0,
-            &[
-                (0.0, Color::rgb(0x272729)),
-                (0.55, Color::rgb(0x1D1D1F)),
-                (1.0, Color::rgb(0x151517)),
-            ],
-        );
-        r.fill_rrect_vgradient(
-            MARGIN + 1.0,
-            MARGIN + 1.0,
-            CARD_W - 2.0,
-            120.0,
-            17.0,
-            &[(0.0, Color::rgba(0xFFFFFF, 0.045)), (1.0, Color::rgba(0xFFFFFF, 0.0))],
-        );
+        // Flat single-colour palette background.
+        r.fill_rrect(MARGIN, MARGIN, CARD_W, CARD_H, 18.0, Color::rgb(0x1E1E20));
         r.stroke_rrect(
             MARGIN + 0.5,
             MARGIN + 0.5,
@@ -855,7 +930,7 @@ impl Quick {
         let sy = MARGIN + 15.0;
         let scy = sy + 11.0;
         r.fill_circle(sx + 6.0, scy, 5.2, dim);
-        r.fill_circle(sx + 6.0, scy, 3.4, Color::rgb(0x191920));
+        r.fill_circle(sx + 6.0, scy, 3.4, Color::rgb(0x1E1E20));
         r.line(sx + 10.0, scy + 4.0, sx + 14.5, scy + 8.5, 1.7, dim);
         let tx = sx + 26.0;
         let tw = CARD_W - 70.0;
@@ -1000,29 +1075,42 @@ impl Quick {
                 let bx = row_x + 12.0;
                 let by = vy + 8.0;
                 let bs = 30.0;
-                let (badge_bg, badge_fg) = match row.kind {
-                    Kind::Command => (Color::rgba(0xFFFFFF, 0.13), text),
-                    Kind::App => (Color::rgba(0xFFFFFF, 0.09), Color::rgba(0xFFFFFF, 0.92)),
-                    Kind::File => (Color::rgba(0xFFFFFF, 0.065), Color::rgba(0xFFFFFF, 0.72)),
-                };
-                r.fill_rrect(bx, by, bs, bs, 9.0, badge_bg);
-                let letter = row
-                    .title
-                    .chars()
-                    .next()
-                    .map(|c| c.to_uppercase().to_string())
-                    .unwrap_or_else(|| "?".to_string());
-                r.text(
-                    &letter,
-                    bx,
-                    by + 7.0,
-                    bs,
-                    16.0,
-                    10.4,
-                    700,
-                    Align::Center,
-                    badge_fg,
-                );
+                let mut drew_icon = false;
+                if let Some(path) = &row.icon {
+                    if !r.process_icon_known(path) {
+                        let hicon = system::file_icon(path);
+                        r.load_process_icon(path, hicon);
+                    }
+                    if r.has_process_icon(path) {
+                        r.draw_process_icon(path, bx, by, bs, 1.0);
+                        drew_icon = true;
+                    }
+                }
+                if !drew_icon {
+                    let (badge_bg, badge_fg) = match row.kind {
+                        Kind::Command => (Color::rgba(0xFFFFFF, 0.13), text),
+                        Kind::App => (Color::rgba(0xFFFFFF, 0.09), Color::rgba(0xFFFFFF, 0.92)),
+                        Kind::File => (Color::rgba(0xFFFFFF, 0.065), Color::rgba(0xFFFFFF, 0.72)),
+                    };
+                    r.fill_rrect(bx, by, bs, bs, 9.0, badge_bg);
+                    let letter = row
+                        .title
+                        .chars()
+                        .next()
+                        .map(|c| c.to_uppercase().to_string())
+                        .unwrap_or_else(|| "?".to_string());
+                    r.text(
+                        &letter,
+                        bx,
+                        by + 7.0,
+                        bs,
+                        16.0,
+                        10.4,
+                        700,
+                        Align::Center,
+                        badge_fg,
+                    );
+                }
                 // Title + subtitle.
                 let text_x = bx + bs + 12.0;
                 let text_w = row_w - (text_x - row_x) - 112.0;
@@ -1441,6 +1529,7 @@ pub fn open(app: &mut App) {
         q.next_index_poll = Instant::now();
         q.query.clear();
         q.lang_pending = false;
+        q.lbtn_down = false;
         q.sel = 0;
         q.scroll = 0;
         q.hover = None;
@@ -1459,6 +1548,7 @@ pub fn open(app: &mut App) {
         let _ = SetFocus(q.hwnd);
         let _ = AttachThreadInput(cur_tid, fg_tid, false);
         inherit_layout(prev_layout);
+        q.has_fg = GetForegroundWindow() == q.hwnd;
         q.activity();
     }
 }
@@ -1501,6 +1591,30 @@ pub fn tick(app: &mut App) {
             }
         }
         let target = if q.closing { 0.0 } else { 1.0 };
+        // Clicking anywhere outside the palette dismisses it, regardless of
+        // how focus was moved to the other window.
+        // Clicking anywhere outside the palette dismisses it. Two triggers:
+        // losing the foreground (click on another window / taskbar / Alt+Tab)
+        // and a mouse press outside the palette rect while focus was not moved
+        // by the system (layered tool windows sometimes skip WM_KILLFOCUS).
+        if q.open && !q.closing {
+            if q.has_fg && q.open_t > 0.3 && GetForegroundWindow() != q.hwnd {
+                q.close();
+            }
+            let down = (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0;
+            if down && !q.lbtn_down {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(q.hwnd, &mut rc).is_ok()
+                        && (pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top || pt.y >= rc.bottom)
+                    {
+                        q.close();
+                    }
+                }
+            }
+            q.lbtn_down = down;
+        }
         if (q.open_t - target).abs() > 0.0005 {
             let k = 1.0 - (-q.dt / 0.075).exp();
             q.open_t += (target - q.open_t) * k;
