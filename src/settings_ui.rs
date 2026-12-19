@@ -1176,10 +1176,18 @@ pub fn tick(app: &mut App) {
         }
         ui.scroll = ui.scroll.clamp(0.0, ui.max_scroll);
 
+        // Opening and closing the island from rest was much quicker than the
+        // real pill. Run a fixed-duration tween (slightly slower to open than
+        // to close) and ease it in and out so it feels deliberate.
         let target = if ui.preview_open { 1.0 } else { 0.0 };
-        if (ui.preview_t - target).abs() > 0.005 {
-            let k = 1.0 - (-ui.dt / 0.09).exp();
-            ui.preview_t += (target - ui.preview_t) * k;
+        if (ui.preview_t - target).abs() > 0.0005 {
+            let dur = if target > ui.preview_t { 0.52 } else { 0.42 };
+            let step = ui.dt / dur;
+            if ui.preview_t < target {
+                ui.preview_t = (ui.preview_t + step).min(target);
+            } else {
+                ui.preview_t = (ui.preview_t - step).max(target);
+            }
             ui.dirty = true;
         } else {
             ui.preview_t = target;
@@ -2805,6 +2813,17 @@ fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
 }
 
+/// Symmetric cubic ease: slow start, fast middle, soft landing.
+fn ease_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        let u = -2.0 * t + 2.0;
+        1.0 - u * u * u / 2.0
+    }
+}
+
 /// Draw the full logo (mark, orbit and stars) inside a box, letterboxed to
 /// keep its proportions. Uses the pre-scaled copy closest to the physical
 /// target size so small tiles never look pixelated.
@@ -3674,26 +3693,33 @@ impl SettingsUi {
         let saved_panel_h = app.panel_h;
         let saved_welcome = app.welcome_active;
         let saved_toast = app.toast_a;
+        let saved_shape_t = app.shape_t;
+        let saved_skin_t = app.skin_t;
         let saved_hits = std::mem::take(&mut app.hits);
         let saved_mix = std::mem::take(&mut app.mixer_sliders);
-        let e = ease_out(self.preview_t);
+        let e = ease_in_out(self.preview_t);
         app.tab = Tab::Music;
         app.panel_h = app::MUSIC_PANEL_H;
         app.welcome_active = false;
         app.toast_a = 0.0;
         app.t = e;
         app.c = e;
+        // Mirror the selected shape and skin at once instead of inheriting the
+        // live island's morph, which may still be in flight when this frame is
+        // drawn.
+        app.shape_t = if app.settings.shape == IslandShape::Notch { 1.0 } else { 0.0 };
+        app.skin_t = if app.settings.skin == IslandSkin::Liquid { 1.0 } else { 0.0 };
 
-        // Fit the island itself, not the whole layered window: the pill state
-        // is only ~126 px wide, and scaling by the window width left it as a
-        // speck in the middle of the stage.
+        // The island belongs to the top edge of the screen, like the real one:
+        // a capsule keeps its small top gap, a notch sits flush with the edge,
+        // and an expanded panel grows downwards from the same line.
         let (ix, iy, iw, ih, _) = app.panel_geom();
         let k = ((sw - 44.0) / iw.max(1.0))
-            .min((sh - 30.0) / ih.max(1.0))
+            .min((sh - 12.0 - iy) / ih.max(1.0))
             .min(1.45)
             .max(0.1);
         let ox = sx + (sw - iw * k) / 2.0 - ix * k;
-        let oy = sy + (sh - ih * k) / 2.0 + 2.0 - iy * k;
+        let oy = sy;
 
         r.set_backdrop_enabled(false);
         r.push_transform(ox, oy, k);
@@ -3706,6 +3732,8 @@ impl SettingsUi {
         app.panel_h = saved_panel_h;
         app.welcome_active = saved_welcome;
         app.toast_a = saved_toast;
+        app.shape_t = saved_shape_t;
+        app.skin_t = saved_skin_t;
         app.hits = saved_hits;
         app.mixer_sliders = saved_mix;
 
