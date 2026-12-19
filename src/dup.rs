@@ -99,6 +99,14 @@ impl DesktopDuplicator {
         }
     }
 
+    /// Whether the physical point `(px, py)` lies on the duplicated output.
+    pub fn covers(&self, px: i32, py: i32) -> bool {
+        px >= self.out_left
+            && px < self.out_left + self.out_w as i32
+            && py >= self.out_top
+            && py < self.out_top + self.out_h as i32
+    }
+
     /// Discard a frame that may have been composed before the window's capture
     /// affinity changed, so it can never be reflected into the glass.
     pub fn drain(&mut self) {

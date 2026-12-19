@@ -10,6 +10,7 @@ mod drag;
 mod dup;
 mod icons;
 mod media;
+mod quick;
 mod render;
 mod settings_ui;
 mod spectrum;
@@ -33,8 +34,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_C, VK_CONTROL, VK_SHIFT, VK_V,
+    GetCapture, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    UnregisterHotKey, HOT_KEY_MODIFIERS, TME_LEAVE, TRACKMOUSEEVENT, VK_C, VK_CONTROL, VK_SHIFT,
+    VK_V,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
@@ -50,6 +52,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 /// Sent by a second launch of the exe: reveal the island and replay the
 /// greeting, so double-clicking the icon always shows the animation.
 const WM_REPLAY_WELCOME: u32 = WM_APP + 2;
+/// Global hotkey id for the quick-launch palette.
+const HOTKEY_QUICK: i32 = 0x51;
 static mut APP_PTR: *mut App = null_mut();
 /// Window that had focus before the timer field stole it, so we can hand it back.
 static PREV_FG: AtomicIsize = AtomicIsize::new(0);
@@ -396,6 +400,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 app.dirty = true;
                 return LRESULT(0);
             }
+            WM_HOTKEY => {
+                if w.0 as i32 == HOTKEY_QUICK {
+                    quick::open(app);
+                }
+                return LRESULT(0);
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 return LRESULT(0);
@@ -633,6 +643,7 @@ fn main() {
         let app_icon =
             appicon::create().unwrap_or_else(|| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
         let app_icon_big = appicon::create_large().unwrap_or(app_icon);
+        quick::set_icons(app_icon_big, app_icon);
 
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -726,6 +737,8 @@ fn main() {
         let mut duplicator: Option<dup::DesktopDuplicator> = None;
         let mut dup_retry = Instant::now();
         let mut cap_buf: Vec<u8> = Vec::new();
+        // Keep the global quick-launch hotkey in sync with the settings.
+        let mut hotkey_applied: (bool, String) = (false, String::new());
         'outer: loop {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
@@ -745,6 +758,33 @@ fn main() {
                 settings_ui::request(app, section, app_icon_big, app_icon);
             }
             settings_ui::tick(app);
+            quick::tick(app);
+            if hotkey_applied.0 != app.settings.quick_launcher
+                || hotkey_applied.1 != app.settings.quick_hotkey
+            {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_QUICK);
+                if app.settings.quick_launcher {
+                    if let Some((mods, vk)) = quick::parse_hotkey(&app.settings.quick_hotkey) {
+                        if RegisterHotKey(
+                            hwnd,
+                            HOTKEY_QUICK,
+                            HOT_KEY_MODIFIERS(mods | 0x4000),
+                            vk,
+                        )
+                        .is_err()
+                        {
+                            render::log(&format!(
+                                "hotkey failed: {}",
+                                app.settings.quick_hotkey
+                            ));
+                        }
+                    }
+                }
+                hotkey_applied = (
+                    app.settings.quick_launcher,
+                    app.settings.quick_hotkey.clone(),
+                );
+            }
             // The interface-scale slider rewrites `app.scale`. Rebuild the
             // render surface once and keep the island centred at the top.
             if (app.scale - scale).abs() > 0.0005 {
@@ -941,12 +981,16 @@ fn main() {
                     let until = next_backdrop.saturating_duration_since(Instant::now());
                     nap = until.min(Duration::from_millis(3));
                 }
+                if let Some(hint) = settings_ui::wake_hint() {
+                    nap = nap.min(hint).min(Duration::from_millis(3));
+                }
                 if !nap.is_zero() {
                     std::thread::sleep(nap);
                 }
             }
         }
 
+        let _ = UnregisterHotKey(hwnd, HOTKEY_QUICK);
         let _ = RemoveClipboardFormatListener(hwnd);
         let mut nid: NOTIFYICONDATAW = zeroed();
         nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -954,6 +998,7 @@ fn main() {
         nid.uID = 1;
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
         settings_ui::destroy();
+        quick::destroy();
         let _ = DestroyWindow(hwnd);
         drop(Box::from_raw(APP_PTR));
         let _ = DestroyIcon(app_icon);

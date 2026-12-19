@@ -20,6 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{self, AiField, App, Sel, SettingsSection, Tab};
 use crate::backdrop;
+use crate::dup;
+use crate::quick;
 use crate::render::{Align, Color, Renderer};
 use crate::system::{self, IslandShape, IslandSkin, IslandTheme, TimeFormat};
 use crate::ui;
@@ -170,6 +172,7 @@ enum Toggle {
     Confirm,
     IslandBlur,
     WindowBlur,
+    QuickLauncher,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -207,6 +210,7 @@ enum Hit {
     PickFile,
     Pick(usize),
     PickDone,
+    QuickHotkey,
     DockAdd,
     DockRemove(usize),
     Tab(usize),
@@ -235,16 +239,17 @@ const ENTRIES: &[Entry] = &[
     Entry { title: "Задержка открытия", section: Section::General, keys: "открытие задержка hover наведение" },
     Entry { title: "Задержка закрытия", section: Section::General, keys: "закрытие задержка уход курсор" },
     Entry { title: "Запускать с Windows", section: Section::General, keys: "автозапуск старт windows автозагрузка" },
+    Entry { title: "Быстрый запуск (Alt+Space)", section: Section::General, keys: "быстрый запуск поиск launcher spotlight everything палитра горячая клавиша alt space файлы приложения" },
     Entry { title: "Скрывать в играх", section: Section::General, keys: "игры fullscreen полный экран скрыть" },
     Entry { title: "Выход", section: Section::General, keys: "выйти закрыть quit завершить" },
     Entry { title: "Форма острова", section: Section::Appearance, keys: "форма капсула чёлка вырез notch capsule" },
     Entry { title: "Скин острова", section: Section::Appearance, keys: "скин жидкий желе анимация внешний вид" },
     Entry { title: "Размер интерфейса", section: Section::Appearance, keys: "размер масштаб текст крупнее scale" },
     Entry { title: "Ширина острова", section: Section::Appearance, keys: "ширина панель размер" },
-    Entry { title: "Прозрачность", section: Section::Appearance, keys: "прозрачность стекло размытие opacity" },
-    Entry { title: "Размытие фона", section: Section::Appearance, keys: "размытие блюр фон стекло blur" },
-    Entry { title: "Прозрачность окна", section: Section::Appearance, keys: "прозрачность окно настройки стекло" },
-    Entry { title: "Размытие окна", section: Section::Appearance, keys: "размытие окно настройки блюр" },
+    Entry { title: "Прозрачность (экспериментально)", section: Section::Appearance, keys: "прозрачность стекло размытие opacity экспериментальная experimental" },
+    Entry { title: "Размытие фона", section: Section::Appearance, keys: "размытие блюр фон стекло blur экспериментальная" },
+    Entry { title: "Прозрачность окна (экспериментально)", section: Section::Appearance, keys: "прозрачность окно настройки стекло экспериментальная" },
+    Entry { title: "Размытие окна", section: Section::Appearance, keys: "размытие окно настройки блюр экспериментальная" },
     Entry { title: "Тема острова", section: Section::Appearance, keys: "тема тёмная светлая система оформление" },
     Entry { title: "Цвет острова", section: Section::Appearance, keys: "цвет фон палитра остров" },
     Entry { title: "Акцентный цвет", section: Section::Appearance, keys: "акцент цвет кнопки выделение" },
@@ -440,10 +445,15 @@ pub struct SettingsUi {
     backdrop_ok: bool,
     /// Bumped whenever the captured backdrop changes, part of the frame-cache key.
     backdrop_gen: u32,
-    /// When the periodic desktop capture runs next (fast while busy, slow at rest).
+    /// When the periodic desktop capture runs next.
     next_backdrop: Instant,
-    /// Last pointer/keyboard interaction; keeps the fast refresh alive briefly.
-    activity: Instant,
+    /// DXGI desktop duplication for 60 fps frosted glass (GDI as fallback).
+    duplicator: Option<dup::DesktopDuplicator>,
+    dup_retry: Instant,
+    cap_buf: Vec<u8>,
+    /// Window rect of the last backdrop capture; if the window moved, even an
+    /// unchanged desktop needs a fresh crop from the new position.
+    last_backdrop_rect: (i32, i32, i32, i32),
     /// Whether the window is currently hidden from screen capture.
     excluded: bool,
     /// Cached static frame (shadows, frosted glass, sidebar) blitted each frame.
@@ -464,6 +474,8 @@ pub struct SettingsUi {
     pending_search: Option<(f32, f32, bool)>,
     pending_text: Option<(AiField, f32, f32, bool)>,
     dragging_text: Option<AiField>,
+    /// Waiting for the user to press the new quick-launcher hotkey.
+    hotkey_recording: bool,
     preview_open: bool,
     preview_t: f32,
     picker: Option<Vec<String>>,
@@ -507,7 +519,10 @@ impl SettingsUi {
             backdrop_ok: false,
             backdrop_gen: 0,
             next_backdrop: Instant::now(),
-            activity: Instant::now(),
+            duplicator: None,
+            dup_retry: Instant::now(),
+            cap_buf: Vec::new(),
+            last_backdrop_rect: (i32::MIN, i32::MIN, 0, 0),
             excluded: false,
             bg_valid: false,
             bg_key: 0,
@@ -526,6 +541,7 @@ impl SettingsUi {
             pending_search: None,
             pending_text: None,
             dragging_text: None,
+            hotkey_recording: false,
             preview_open: false,
             preview_t: 0.0,
             picker: None,
@@ -581,6 +597,7 @@ impl SettingsUi {
         self.search_active = false;
         self.dragging = false;
         self.press = None;
+        self.hotkey_recording = false;
         app.unfocus_ai();
         app.dirty = true;
         self.dirty = true;
@@ -600,17 +617,19 @@ impl SettingsUi {
         }
     }
 
-    /// Re-capture the desktop behind the window and blur it. Called on open,
-    /// after a drag and when the user flips the window blur switch.
-    fn refresh_backdrop(&mut self) {
+    /// Re-capture the desktop behind the window and blur it. Returns true only
+    /// when a new backdrop image was uploaded (an unchanged desktop yields
+    /// `false`, so no redraw is scheduled). Uses DXGI desktop duplication for
+    /// video-rate updates and falls back to GDI capture when needed.
+    fn refresh_backdrop(&mut self) -> bool {
         self.backdrop_dirty = false;
         self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
         let Some(mut r) = self.renderer.take() else {
-            return;
+            return false;
         };
         if self.hwnd.0.is_null() {
             self.renderer = Some(r);
-            return;
+            return false;
         }
         let app = unsafe {
             if APP.is_null() {
@@ -623,26 +642,78 @@ impl SettingsUi {
         if !blur_on {
             r.clear_backdrop();
             self.backdrop_ok = false;
+            self.duplicator = None;
             self.renderer = Some(r);
-            return;
+            return false;
         }
         let mut rc = RECT::default();
         if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_err() {
             self.renderer = Some(r);
-            return;
+            return false;
         }
         let w = (rc.right - rc.left).max(8) as u32;
         let h = (rc.bottom - rc.top).max(8) as u32;
+        let rect_key = (rc.left, rc.top, w as i32, h as i32);
+        let rect_changed = self.last_backdrop_rect != rect_key;
         let scale = r.scale();
         let cw = ((W * 0.24) * scale).round().max(8.0) as u32;
         let ch = ((H * 0.24) * scale).round().max(8.0) as u32;
+        let sigma = 14.0 * scale * 0.24;
+        let cx = rc.left + w as i32 / 2;
+        let cy = rc.top + h as i32 / 2;
+        let now = Instant::now();
+        if self.duplicator.is_none() && now >= self.dup_retry {
+            self.duplicator = dup::DesktopDuplicator::new_at(cx, cy);
+            if self.duplicator.is_none() {
+                self.dup_retry = now + Duration::from_millis(800);
+            }
+        }
+        if let Some(d) = self.duplicator.as_ref() {
+            if !d.covers(cx, cy) {
+                self.duplicator = None;
+            }
+        }
+        // While dragging, the desktop under the window does not change, so
+        // duplication reports "no new frame"; use GDI to follow the window.
+        if !self.dragging {
+            if let Some(d) = self.duplicator.as_mut() {
+                match d.capture_scaled(rc.left, rc.top, w, h, cw, ch, &mut self.cap_buf) {
+                    dup::Capture::Frame => {
+                        let img = backdrop::blur(
+                            &self.cap_buf,
+                            cw as usize * 4,
+                            cw as usize,
+                            ch as usize,
+                            sigma,
+                        );
+                        r.set_backdrop(&img, cw, ch);
+                        self.backdrop_ok = true;
+                        self.last_backdrop_rect = rect_key;
+                        self.renderer = Some(r);
+                        return true;
+                    }
+                    dup::Capture::NoChange if !rect_changed => {
+                        self.backdrop_ok = true;
+                        self.renderer = Some(r);
+                        return false;
+                    }
+                    dup::Capture::NoChange => {}
+                    dup::Capture::Lost => {
+                        self.duplicator = None;
+                        self.dup_retry = Instant::now() + Duration::from_millis(600);
+                    }
+                }
+            }
+        }
+        // GDI fallback (or a moved window over a static desktop).
         if let Some((src, stride)) = r.capture_scaled(rc.left, rc.top, w, h, cw, ch) {
-            let sigma = 14.0 * scale * 0.24;
             let img = backdrop::blur(src, stride, cw as usize, ch as usize, sigma);
             r.set_backdrop(&img, cw, ch);
             self.backdrop_ok = true;
+            self.last_backdrop_rect = rect_key;
         }
         self.renderer = Some(r);
+        true
     }
 
     fn render(&mut self, app: &mut App) {
@@ -1050,6 +1121,7 @@ pub fn request(app: &mut App, section: SettingsSection, icon_big: HICON, icon_sm
         ui.dragging = false;
         ui.press = None;
         ui.hover = None;
+        ui.hotkey_recording = false;
         ui.preview_open = false;
         ui.preview_t = 0.0;
         ui.page_t = 1.0;
@@ -1065,22 +1137,26 @@ pub fn request(app: &mut App, section: SettingsSection, icon_big: HICON, icon_sm
         ui.seg_anims.clear();
         ui.backdrop_dirty = false;
         ui.backdrop_ok = false;
-        ui.next_backdrop = Instant::now() + Duration::from_millis(170);
-        ui.activity = Instant::now();
+        ui.last_backdrop_rect = (i32::MIN, i32::MIN, 0, 0);
+        ui.next_backdrop = Instant::now() + Duration::from_millis(16);
         ui.dirty = true;
         ui.last = Instant::now();
         ui.next_blink = Instant::now();
 
         // Capture while the HWND is still hidden, then show the finished frame.
-        // The capture exclusion is applied by `tick` as soon as the window is
-        // visible and only while the frosted glass is actually on.
+        // The capture exclusion is applied as soon as the window is visible
+        // and only while the frosted glass is actually on.
         ui.refresh_backdrop();
         ui.render(app);
         if glass_on(app) {
             ui.excluded = true;
             let _ = SetWindowDisplayAffinity(ui.hwnd, WDA_EXCLUDEFROMCAPTURE);
+            if let Some(d) = ui.duplicator.as_mut() {
+                d.drain();
+            }
         } else {
             ui.excluded = false;
+            ui.duplicator = None;
             let _ = SetWindowDisplayAffinity(ui.hwnd, WDA_NONE);
         }
         let _ = ShowWindow(ui.hwnd, SW_SHOW);
@@ -1188,6 +1264,14 @@ pub fn tick(app: &mut App) {
             ui.excluded = want_excl;
             let aff = if want_excl { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
             let _ = SetWindowDisplayAffinity(ui.hwnd, aff);
+            if want_excl {
+                // Drop any frame composed before the exclusion applied.
+                if let Some(d) = ui.duplicator.as_mut() {
+                    d.drain();
+                }
+            } else {
+                ui.duplicator = None;
+            }
         }
         if ui.backdrop_dirty && !ui.closing {
             ui.refresh_backdrop();
@@ -1230,31 +1314,50 @@ pub fn tick(app: &mut App) {
         if matches!(app.update_state, State::Checking | State::Installing) {
             ui.dirty = true;
         }
-        // Periodic refresh independent of mouse release: fast while dragging,
-        // animating or actively used, lazy at rest. Dragging only moves the
-        // window in `WM_MOUSEMOVE`, so the main loop keeps ticking and this
-        // timer keeps the glass following the desktop live.
+        // Video-rate frosted glass, same cadence as the island: poll the DXGI
+        // duplicator about every 16 ms, but only redraw when a new desktop
+        // frame actually arrived. A static desktop costs only the cheap poll;
+        // dragging falls back to GDI so the glass follows the moving window.
         if glass_on(app) && !ui.closing && now >= ui.next_backdrop {
-            let was_dirty = ui.dirty;
-            ui.refresh_backdrop();
-            ui.dirty = true;
-            let busy = was_dirty
-                || ui.dragging
-                || ui.open_t < 0.999
-                || now.duration_since(ui.activity) < Duration::from_millis(400);
-            let ms = if busy { 170 } else { 1500 };
-            ui.next_backdrop = Instant::now() + Duration::from_millis(ms);
+            let started = Instant::now();
+            if ui.refresh_backdrop() {
+                ui.dirty = true;
+            }
+            let period = if ui.duplicator.is_some() { 13 } else { 40 };
+            ui.next_backdrop = started + Duration::from_millis(period);
         }
         if ui.dirty {
             let started = Instant::now();
             ui.render(app);
             // Keep animations smooth without pegging a core: the software
-            // renderer is paced to roughly 90 fps.
-            let budget = Duration::from_millis(11);
-            if let Some(rest) = budget.checked_sub(started.elapsed()) {
-                std::thread::sleep(rest);
+            // renderer is paced to roughly 90 fps. While the backdrop is
+            // refreshing at display rate, the capture timer paces frames.
+            if !(glass_on(app) && !ui.closing) {
+                let budget = Duration::from_millis(11);
+                if let Some(rest) = budget.checked_sub(started.elapsed()) {
+                    std::thread::sleep(rest);
+                }
             }
         }
+    }
+}
+
+/// How long the main loop may sleep before the settings window wants to poll
+/// the desktop for a new backdrop frame.
+pub fn wake_hint() -> Option<Duration> {
+    unsafe {
+        if UI.is_null() || APP.is_null() {
+            return None;
+        }
+        let ui = &*UI;
+        if !ui.open || ui.closing {
+            return None;
+        }
+        let app = &*APP;
+        if !glass_on(app) {
+            return None;
+        }
+        Some(ui.next_backdrop.saturating_duration_since(Instant::now()))
     }
 }
 
@@ -1312,7 +1415,10 @@ impl SettingsUi {
     }
 
     fn mouse_down(&mut self, app: &mut App, hwnd: HWND, x: f32, y: f32) {
-        self.activity = Instant::now();
+        if self.hotkey_recording {
+            self.hotkey_recording = false;
+            self.dirty = true;
+        }
         if y < HEADER_H && !self.hit_rect(Hit::Close).map(|r| r.contains(x, y)).unwrap_or(false) {
             self.dragging = true;
             self.search_active = false;
@@ -1395,7 +1501,6 @@ impl SettingsUi {
     }
 
     fn mouse_move(&mut self, app: &mut App, hwnd: HWND, x: f32, y: f32) {
-        self.activity = Instant::now();
         if self.dragging {
             unsafe {
                 let mut pt = POINT::default();
@@ -1434,7 +1539,6 @@ impl SettingsUi {
     }
 
     fn mouse_up(&mut self, app: &mut App, hwnd: HWND, x: f32, y: f32) {
-        self.activity = Instant::now();
         let was_dragging = self.dragging;
         self.dragging = false;
         let hit = self.find(x, y);
@@ -1495,7 +1599,6 @@ impl SettingsUi {
     }
 
     fn wheel(&mut self, app: &mut App, delta: i32, x: f32, y: f32) {
-        self.activity = Instant::now();
         if self.picker.is_some() {
             self.picker_scroll = (self.picker_scroll - delta as f32 / 120.0 * 52.0)
                 .clamp(0.0, self.picker_max);
@@ -1522,7 +1625,6 @@ impl SettingsUi {
     }
 
     fn char(&mut self, app: &mut App, ch: u32) {
-        self.activity = Instant::now();
         if self.search_active {
             match ch {
                 8 => {
@@ -1573,7 +1675,29 @@ impl SettingsUi {
     }
 
     fn key(&mut self, app: &mut App, key: u16, ctrl: bool, shift: bool) {
-        self.activity = Instant::now();
+        if self.hotkey_recording {
+            if key == 0x1B {
+                self.hotkey_recording = false;
+                self.dirty = true;
+                return;
+            }
+            // Ignore standalone modifier presses; wait for the actual key.
+            if matches!(key, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C) {
+                return;
+            }
+            let down = |vk: i32| unsafe { GetKeyState(vk) < 0 };
+            let c = ctrl || down(0x11);
+            let a = down(0x12);
+            let s = shift || down(0x10);
+            let w = down(0x5B) || down(0x5C);
+            if let Some(combo) = quick::hotkey_from_key(key, c, a, s, w) {
+                app.settings.quick_hotkey = combo;
+                app.save();
+                self.hotkey_recording = false;
+                self.dirty = true;
+            }
+            return;
+        }
         const VK_ESCAPE: u16 = 0x1B;
         const VK_RETURN: u16 = 0x0D;
         const VK_LEFT: u16 = 0x25;
@@ -1887,6 +2011,10 @@ impl SettingsUi {
                 self.picker_scroll = 0.0;
                 self.dirty = true;
             }
+            Hit::QuickHotkey => {
+                self.hotkey_recording = true;
+                self.dirty = true;
+            }
             Hit::PickFile => {
                 if let Some(name) = system::pick_app_process(hwnd) {
                     if !app
@@ -2008,6 +2136,7 @@ impl SettingsUi {
                 app.settings.window_blur = !app.settings.window_blur;
                 self.backdrop_dirty = true;
             }
+            Toggle::QuickLauncher => app.settings.quick_launcher = !app.settings.quick_launcher,
         }
         app.save();
         app.dirty = true;
@@ -2183,13 +2312,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             ui.char(app, w.0 as u32);
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let key = w.0 as u16;
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             ui.key(app, key, ctrl, shift);
             LRESULT(0)
         }
+        WM_SYSCHAR => LRESULT(0),
         WM_DPICHANGED => {
             let dpi = (w.0 & 0xFFFF) as f32;
             let factor = (dpi / 96.0).clamp(1.0, 2.6);
@@ -3865,6 +3995,107 @@ impl SettingsUi {
         );
         y += h + GAP;
 
+        // ---- quick launcher ------------------------------------------------
+        let hq = 62.0 + 58.0 + 58.0 + 10.0;
+        self.panel(r, p, x, y, w, hq);
+        let mut cy = self.panel_head(
+            r,
+            p,
+            x,
+            y,
+            w,
+            "Быстрый запуск",
+            "Палитра поиска по приложениям, файлам и командам — как Spotlight / Everything.",
+        );
+        self.sep(r, p, x, cy, w);
+        cy = self.toggle_row(
+            r,
+            p,
+            x,
+            cy,
+            w,
+            "Включить быстрый запуск",
+            "Открывать палитру по горячей клавише в любом приложении.",
+            Toggle::QuickLauncher,
+            app.settings.quick_launcher,
+        );
+        self.sep(r, p, x, cy, w);
+        let hit = Hit::QuickHotkey;
+        let hover = self.hover == Some(hit);
+        r.text(
+            "Горячая клавиша",
+            x + 20.0,
+            cy + 11.0,
+            w - 200.0,
+            20.0,
+            11.2,
+            550,
+            Align::Left,
+            p.text,
+        );
+        let desc = if self.hotkey_recording {
+            "Нажмите новое сочетание… Esc — отмена"
+        } else {
+            "Нажмите на кнопку и введите сочетание клавиш."
+        };
+        r.text(
+            desc,
+            x + 20.0,
+            cy + 30.0,
+            w - 200.0,
+            17.0,
+            9.2,
+            450,
+            Align::Left,
+            p.dim,
+        );
+        let bw = 150.0;
+        let bx = x + w - 20.0 - bw;
+        let by = cy + (58.0 - 34.0) / 2.0;
+        let rec = self.hotkey_recording;
+        r.fill_rrect(
+            bx,
+            by,
+            bw,
+            34.0,
+            9.0,
+            if rec {
+                p.accent.with_a(0.24)
+            } else if hover {
+                p.ov(0.13)
+            } else {
+                p.ov(0.07)
+            },
+        );
+        r.stroke_rrect(
+            bx + 0.5,
+            by + 0.5,
+            bw - 1.0,
+            33.0,
+            8.5,
+            1.0,
+            if rec { p.accent.with_a(0.7) } else { p.line },
+            false,
+        );
+        let label = if rec {
+            "Нажмите…".to_string()
+        } else {
+            quick::pretty_hotkey(&app.settings.quick_hotkey)
+        };
+        r.text(
+            &label,
+            bx,
+            by + 8.5,
+            bw,
+            18.0,
+            9.8,
+            600,
+            Align::Center,
+            if rec || hover { p.text } else { p.muted },
+        );
+        self.hit_visible(hit, Rect::new(bx, by, bw, 34.0));
+        y += hq + GAP;
+
         // ---- system actions -------------------------------------------------
         let h2 = 62.0 + 58.0 * 2.0 + 10.0;
         self.panel(r, p, x, y, w, h2);
@@ -4057,7 +4288,7 @@ impl SettingsUi {
             y,
             w,
             "Размеры",
-            "Прозрачность, масштаб интерфейса, ширина и эквалайзер.",
+            "Масштаб, ширина и эквалайзер. Прозрачность — экспериментальная функция.",
         );
         self.sep(r, p, x, cy, w);
         cy = self.slider_row(
@@ -4066,7 +4297,7 @@ impl SettingsUi {
             x,
             cy,
             w,
-            "Прозрачность острова",
+            "Прозрачность (экспериментально)",
             &format!("{} %", app.settings.opacity),
             Slider::Opacity,
             (app.settings.opacity as f32 - 40.0) / 60.0,
@@ -4118,8 +4349,8 @@ impl SettingsUi {
             x,
             y,
             w,
-            "Стекло",
-            "Размытие рабочего стола под островом и под этим окном.",
+            "Стекло (экспериментально)",
+            "Экспериментальная функция: размытие рабочего стола под островом и под этим окном.",
         );
         self.sep(r, p, x, cy, w);
         cy = self.toggle_row(

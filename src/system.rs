@@ -197,6 +197,10 @@ pub struct Settings {
     pub new_year_snow: bool,
     /// String of coloured lights around the island edge.
     pub new_year_garland: bool,
+    /// Global quick-launch palette (applications, files and commands).
+    pub quick_launcher: bool,
+    /// Hotkey that opens the palette, e.g. `Alt+Space`.
+    pub quick_hotkey: String,
 }
 
 impl Default for Settings {
@@ -212,9 +216,9 @@ impl Default for Settings {
             island_color: None,
             accent_color: DEFAULT_ACCENT,
             opacity: 100,
-            island_blur: true,
+            island_blur: false,
             window_opacity: 82,
-            window_blur: true,
+            window_blur: false,
             clock_in_island: true,
             clock_seconds: true,
             time_format: TimeFormat::Auto,
@@ -247,6 +251,8 @@ impl Default for Settings {
             chat_panel_h: 480,
             new_year_snow: true,
             new_year_garland: true,
+            quick_launcher: true,
+            quick_hotkey: "Alt+Space".to_string(),
         }
     }
 }
@@ -724,6 +730,15 @@ pub fn load_settings() -> Settings {
             if let Some(v) = line.strip_prefix("newyear_garland=") {
                 s.new_year_garland = v.trim() != "0";
             }
+            if let Some(v) = line.strip_prefix("quick_launcher=") {
+                s.quick_launcher = v.trim() != "0";
+            }
+            if let Some(v) = line.strip_prefix("quick_hotkey=") {
+                let v = v.trim();
+                if !v.is_empty() {
+                    s.quick_hotkey = v.to_string();
+                }
+            }
             if let Some(v) = line.strip_prefix("clock=") {
                 s.clock_in_island = v.trim() != "0";
             }
@@ -955,7 +970,7 @@ pub fn save_settings(s: &Settings) {
     let discord_token = s.discord_token.replace(['\r', '\n'], " ");
     let discord_refresh = s.discord_refresh.replace(['\r', '\n'], " ");
     let text = format!(
-                "hide_in_games={}\nautostart={}\nhide_for_apps={}\napps={}\nshape={}\nskin={}\ntheme={}\ncolor={}\naccent={:06X}\nopacity={}\nisland_blur={}\nwindow_opacity={}\nwindow_blur={}\nclock={}\nclock_seconds={}\ntime_format={}\nbattery={}\nhide_idle_dots={}\nhidden_tabs={}\ndock_enabled={}\ndock={}\nopen_delay={}\nclose_delay={}\neq_gain={}\nui_scale={}\nwidth={}\nweather_city={}\nupdate_repo={}\ndiscord_client_id={}\ndiscord_token={}\ndiscord_refresh={}\ndiscord_expires={}\nai_base={}\nai_key={}\nai_model={}\nai_mode={}\nai_system={}\nai_workspace={}\nai_agent={}\nai_confirm={}\nnickname={}\nwelcome_seen={}\nchat_panel_h={}\nnewyear_snow={}\nnewyear_garland={}\n",
+                "hide_in_games={}\nautostart={}\nhide_for_apps={}\napps={}\nshape={}\nskin={}\ntheme={}\ncolor={}\naccent={:06X}\nopacity={}\nisland_blur={}\nwindow_opacity={}\nwindow_blur={}\nclock={}\nclock_seconds={}\ntime_format={}\nbattery={}\nhide_idle_dots={}\nhidden_tabs={}\ndock_enabled={}\ndock={}\nopen_delay={}\nclose_delay={}\neq_gain={}\nui_scale={}\nwidth={}\nweather_city={}\nupdate_repo={}\ndiscord_client_id={}\ndiscord_token={}\ndiscord_refresh={}\ndiscord_expires={}\nai_base={}\nai_key={}\nai_model={}\nai_mode={}\nai_system={}\nai_workspace={}\nai_agent={}\nai_confirm={}\nnickname={}\nwelcome_seen={}\nchat_panel_h={}\nnewyear_snow={}\nnewyear_garland={}\nquick_launcher={}\nquick_hotkey={}\n",
         if s.hide_in_games { 1 } else { 0 },
         if s.autostart { 1 } else { 0 },
         if s.hide_for_apps { 1 } else { 0 },
@@ -1000,7 +1015,9 @@ pub fn save_settings(s: &Settings) {
         if s.welcome_seen { 1 } else { 0 },
         s.chat_panel_h,
         if s.new_year_snow { 1 } else { 0 },
-        if s.new_year_garland { 1 } else { 0 }
+        if s.new_year_garland { 1 } else { 0 },
+        if s.quick_launcher { 1 } else { 0 },
+        s.quick_hotkey.replace(['\r', '\n'], " ")
     );
     let _ = std::fs::write(path, text);
 }
