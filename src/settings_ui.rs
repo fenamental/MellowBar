@@ -61,12 +61,19 @@ const ACCENTS: [u32; 10] = [
     0x30D158, 0xFFD60A,
 ];
 
-/// Full brand mark, shown on the About hero.
-const LOGO: &[u8] = include_bytes!("../assets/logo.png");
-/// Cropped mark that stays readable in the title bar and the sidebar footer.
-const LOGO_MARK: &[u8] = include_bytes!("../assets/logo_mark.png");
-const LOGO_KEY: &str = "asset:mellowbar-logo";
-const LOGO_MARK_KEY: &str = "asset:mellowbar-logo-mark";
+/// Pre-scaled crops of the full logo (mark, orbit and stars) with transparent
+/// background. The tile picks the asset that matches its physical pixel size,
+/// so Direct2D only ever resamples by a small factor and the edges stay sharp.
+const LOGO_64: &[u8] = include_bytes!("../assets/logo_64.png");
+const LOGO_128: &[u8] = include_bytes!("../assets/logo_128.png");
+const LOGO_256: &[u8] = include_bytes!("../assets/logo_256.png");
+const LOGO_512: &[u8] = include_bytes!("../assets/logo_512.png");
+const LOGO_64_KEY: &str = "asset:mellowbar-logo-64";
+const LOGO_128_KEY: &str = "asset:mellowbar-logo-128";
+const LOGO_256_KEY: &str = "asset:mellowbar-logo-256";
+const LOGO_512_KEY: &str = "asset:mellowbar-logo-512";
+/// Width / height of the cropped artwork.
+const LOGO_ASPECT: f32 = 1189.0 / 969.0;
 
 const ISLAND_COLORS: [Option<u32>; 12] = [
     None,
@@ -824,22 +831,24 @@ fn step_to(value: &mut f32, target: f32, dt: f32, tau: f32, eps: f32) -> bool {
     }
 }
 
-unsafe fn register_class(icon: HICON) -> HINSTANCE {
+unsafe fn register_class(icon_big: HICON, icon_small: HICON) -> HINSTANCE {
     let hmodule = GetModuleHandleW(None).unwrap_or_default();
     let hinstance = HINSTANCE(hmodule.0);
-    let wc = WNDCLASSW {
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wndproc),
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: hinstance,
-        hIcon: icon,
+        hIcon: icon_big,
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
         hbrBackground: HBRUSH(null_mut()),
         lpszMenuName: windows::core::PCWSTR::null(),
         lpszClassName: w!("MellowBarSettings"),
+        hIconSm: icon_small,
     };
-    let _ = RegisterClassW(&wc);
+    let _ = RegisterClassExW(&wc);
     hinstance
 }
 
@@ -937,7 +946,7 @@ pub fn snapshots(dir: &str, app: &mut App) {
     app.settings.nickname = nickname;
 }
 
-pub fn request(app: &mut App, section: SettingsSection, icon: HICON) {
+pub fn request(app: &mut App, section: SettingsSection, icon_big: HICON, icon_small: HICON) {
     unsafe {
         if UI.is_null() {
             UI = Box::into_raw(Box::new(SettingsUi::blank()));
@@ -952,7 +961,7 @@ pub fn request(app: &mut App, section: SettingsSection, icon: HICON) {
 
         let mut fresh = false;
         if ui.hwnd.0.is_null() {
-            let hinstance = register_class(icon);
+            let hinstance = register_class(icon_big, icon_small);
             let wpx = (W * scale).round() as i32;
             let hpx = (H * scale).round() as i32;
             let sw = GetSystemMetrics(SM_CXSCREEN);
@@ -980,6 +989,19 @@ pub fn request(app: &mut App, section: SettingsSection, icon: HICON) {
         if ui.hwnd.0.is_null() {
             return;
         }
+        // Taskbar buttons and Alt+Tab prefer the explicit window icons.
+        let _ = SendMessageW(
+            ui.hwnd,
+            WM_SETICON,
+            WPARAM(ICON_BIG as usize),
+            LPARAM(icon_big.0 as isize),
+        );
+        let _ = SendMessageW(
+            ui.hwnd,
+            WM_SETICON,
+            WPARAM(ICON_SMALL as usize),
+            LPARAM(icon_small.0 as isize),
+        );
         if !fresh {
             // Re-apply the scale-dependent size if the interface scale changed
             // between opens, keeping the window where the user left it.
@@ -2143,8 +2165,6 @@ impl SettingsUi {
     fn draw_controls(&mut self, r: &mut Renderer, app: &mut App, p: &Pal) {
         self.hits.clear();
         self.text_hits.clear();
-        r.ensure_avatar(LOGO_KEY, Some(LOGO));
-        r.ensure_avatar(LOGO_MARK_KEY, Some(LOGO_MARK));
         self.title_bar(r, p, app);
         self.sidebar(r, p, app);
 
@@ -2346,7 +2366,7 @@ impl SettingsUi {
             p.ov(0.12),
             false,
         );
-        draw_logo_mark(r, mx + 3.0, my + 3.0, tile - 6.0, tile - 6.0);
+        draw_logo(r, mx + 3.0, my + 3.0, tile - 6.0, tile - 6.0);
 
         let tx = mx + tile + 12.0;
         r.text(
@@ -2628,7 +2648,7 @@ impl SettingsUi {
             p.ov(0.12),
             false,
         );
-        draw_logo_mark(r, fx + 16.0, fy + 18.0, 24.0, 24.0);
+        draw_logo(r, fx + 16.0, fy + 18.0, 24.0, 24.0);
         r.text(
             "MellowBar",
             fx + 52.0,
@@ -2785,35 +2805,28 @@ fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
 }
 
-/// Draw the cropped logo mark inside a tile without stretching it: the asset
-/// is 1.44:1, so a square box letterboxes it instead of turning the "m" fat.
-fn draw_logo_mark(r: &mut Renderer, x: f32, y: f32, w: f32, h: f32) {
-    const ASPECT: f32 = 720.0 / 500.0;
-    let (dw, dh) = if w / h > ASPECT {
-        (h * ASPECT, h)
-    } else {
-        (w, w / ASPECT)
-    };
-    r.draw_image(
-        LOGO_MARK_KEY,
-        x + (w - dw) * 0.5,
-        y + (h - dh) * 0.5,
-        dw,
-        dh,
-        1.0,
-    );
-}
-
-/// Draw the full logo (mark, orbit and sparkles) for the large About tile.
+/// Draw the full logo (mark, orbit and stars) inside a box, letterboxed to
+/// keep its proportions. Uses the pre-scaled copy closest to the physical
+/// target size so small tiles never look pixelated.
 fn draw_logo(r: &mut Renderer, x: f32, y: f32, w: f32, h: f32) {
-    const ASPECT: f32 = 1280.0 / 1229.0;
-    let (dw, dh) = if w / h > ASPECT {
-        (h * ASPECT, h)
+    let target_px = w.max(h) * r.scale();
+    let (key, bytes) = if target_px <= 56.0 {
+        (LOGO_64_KEY, LOGO_64)
+    } else if target_px <= 110.0 {
+        (LOGO_128_KEY, LOGO_128)
+    } else if target_px <= 220.0 {
+        (LOGO_256_KEY, LOGO_256)
     } else {
-        (w, w / ASPECT)
+        (LOGO_512_KEY, LOGO_512)
+    };
+    r.ensure_avatar(key, Some(bytes));
+    let (dw, dh) = if w / h > LOGO_ASPECT {
+        (h * LOGO_ASPECT, h)
+    } else {
+        (w, w / LOGO_ASPECT)
     };
     r.draw_image(
-        LOGO_KEY,
+        key,
         x + (w - dw) * 0.5,
         y + (h - dh) * 0.5,
         dw,
@@ -5012,25 +5025,25 @@ impl SettingsUi {
         let ty = y + 40.0;
         let tile = 88.0;
         r.fill_ellipse(tx + tile * 0.5, ty + tile * 0.5, 62.0, 48.0, p.accent.with_a(0.13));
-        r.push_round_clip(tx, ty, tile, tile, 24.0, 1.0);
-        r.fill_vgradient(
+        r.fill_rrect_vgradient(
             tx,
             ty,
             tile,
             tile,
+            24.0,
             &[
                 (0.0, Color::rgb(0x2C2C36)),
                 (1.0, Color::rgb(0x0E0E12)),
             ],
         );
-        r.fill_vgradient(
+        r.fill_rrect_vgradient(
             tx,
             ty,
             tile,
             tile * 0.55,
+            24.0,
             &[(0.0, Color::rgba(0xFFFFFF, 0.10)), (1.0, Color::rgba(0xFFFFFF, 0.0))],
         );
-        r.pop_round_clip();
         r.stroke_rrect(
             tx + 0.5,
             ty + 0.5,

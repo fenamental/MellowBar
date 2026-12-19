@@ -1,24 +1,32 @@
-//! Tray icon built from the MellowBar logo.
+//! Application icons built from the MellowBar logo.
 //!
-//! The notification area is tiny and sits on both dark and light taskbars, so
-//! the silver mark is placed on a near-black rounded tile: the tile gives it a
-//! readable silhouette everywhere, and the glossy "m" keeps the brand. The
-//! picture is decoded from the bundled PNG with WIC, composited at four times
-//! the target size and box-filtered down, which keeps the ring and the sparkle
-//! smooth instead of jagged at 16 px.
+//! The executable embeds `assets/app.ico` (a multi-resolution icon: 16 to
+//! 256 px, a graphite tile with the glossy "m", orbit and stars). Windows
+//! picks the exact bitmap it needs from that resource, so the tray, title bar,
+//! taskbar and Alt+Tab all stay sharp at any DPI. If the resource is missing
+//! (e.g. a test binary without it), the same tile is rendered procedurally
+//! from `assets/logo.png` at the requested size.
 
 use std::ptr::null_mut;
 
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, GetSystemMetrics, HICON, LR_DEFAULTCOLOR, SM_CXSMICON,
+    CreateIconFromResourceEx, GetSystemMetrics, LoadImageW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR,
+    SM_CXICON, SM_CXSMICON,
 };
 
-/// Cropped "m" plus orbit, used for the tiny tray mark.
-const MARK: &[u8] = include_bytes!("../assets/logo_mark.png");
+/// High resolution source logo, with transparent background.
+const LOGO: &[u8] = include_bytes!("../assets/logo.png");
+
+/// Tight bounds of the artwork inside `LOGO` (mark, orbit and stars).
+const CROP_X: f32 = 55.0;
+const CROP_Y: f32 = 82.0;
+const CROP_W: f32 = 1189.0;
+const CROP_H: f32 = 969.0;
 
 /// Premultiplied BGRA sample, used while compositing.
 #[derive(Clone, Copy, Default)]
@@ -136,20 +144,20 @@ fn sample(src: &[u8], w: usize, h: usize, x: f32, y: f32) -> Sample {
     mix(top, bot, fy)
 }
 
-/// Render the icon at `size` pixels into straight RGBA, top-down.
+/// Render the branded tile at `size` pixels into straight RGBA, top-down.
+/// Used as a fallback when the embedded icon resource cannot be loaded.
 fn render_rgba(size: usize) -> Vec<u8> {
-    let Some((src, sw, sh)) = decode_png(MARK) else {
+    let Some((src, sw, sh)) = decode_png(LOGO) else {
         return vec![0u8; size * size * 4];
     };
     let ss = 4usize;
     let big = size * ss;
     let mut acc = vec![[0.0f32; 4]; size * size];
 
-    // The mark is 1.44:1, so it fits by width and stays centred vertically.
-    let margin = size as f32 * 0.09;
-    let draw_w = size as f32 - margin * 2.0;
-    let draw_h = draw_w * sh as f32 / sw as f32;
-    let dx = margin;
+    // The full logo keeps its 1.23:1 proportions and sits centred on the tile.
+    let draw_w = size as f32 * 0.74;
+    let draw_h = draw_w * CROP_H / CROP_W;
+    let dx = (size as f32 - draw_w) * 0.5;
     let dy = (size as f32 - draw_h) * 0.5;
 
     for sy in 0..big {
@@ -193,13 +201,13 @@ fn render_rgba(size: usize) -> Vec<u8> {
             let u = (px - dx) / draw_w;
             let v = (py - dy) / draw_h;
             let logo = if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-                sample(
-                    &src,
-                    sw,
-                    sh,
-                    u * (sw - 1) as f32,
-                    v * (sh - 1) as f32,
-                )
+                let cx = CROP_X + u * (CROP_W - 1.0);
+                let cy = CROP_Y + v * (CROP_H - 1.0);
+                if cx < sw as f32 && cy < sh as f32 {
+                    sample(&src, sw, sh, cx, cy)
+                } else {
+                    Sample::default()
+                }
             } else {
                 Sample::default()
             };
@@ -280,9 +288,24 @@ fn encode_icon_image(size: usize, rgba: &[u8]) -> Vec<u8> {
     v
 }
 
-/// Build the branded icon at the size the notification area asks for.
-pub fn create() -> Option<HICON> {
-    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 48) as usize;
+/// Load the embedded icon resource (`assets/app.ico`, id 1) at `size` pixels.
+fn load_resource(size: i32) -> Option<HICON> {
+    unsafe {
+        let h = LoadImageW(None, PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+            .ok()?;
+        if h.0.is_null() {
+            None
+        } else {
+            Some(HICON(h.0))
+        }
+    }
+}
+
+fn create_at(size: i32) -> Option<HICON> {
+    if let Some(icon) = load_resource(size) {
+        return Some(icon);
+    }
+    let size = size.clamp(16, 256) as usize;
     let rgba = render_rgba(size);
     let image = encode_icon_image(size, &rgba);
     unsafe {
@@ -296,6 +319,19 @@ pub fn create() -> Option<HICON> {
         )
         .ok()
     }
+}
+
+/// Small icon: notification area and title bar, at the system's small icon size.
+pub fn create() -> Option<HICON> {
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
+    create_at(size)
+}
+
+/// Large icon: window class, taskbar button and Alt+Tab, at the system's large
+/// icon size (32 px at 100 %, larger on high-DPI displays).
+pub fn create_large() -> Option<HICON> {
+    let size = unsafe { GetSystemMetrics(SM_CXICON) }.clamp(32, 128);
+    create_at(size)
 }
 
 #[cfg(test)]

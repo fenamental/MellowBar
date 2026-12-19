@@ -626,25 +626,28 @@ fn main() {
         let hmodule = GetModuleHandleW(None).unwrap();
         let hinstance = HINSTANCE(hmodule.0);
         let class_name = w!("MellowBarWindow");
-        // One icon for the window class and the notification area. The
-        // procedural capsule keeps the tray looking like the island instead of
-        // the generic Windows application icon.
+        // Icons: the embedded multi-size resource gives Windows a crisp bitmap
+        // for every slot — tray and title bar use the small one, the window
+        // class / taskbar / Alt+Tab use the large one.
         let app_icon =
             appicon::create().unwrap_or_else(|| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
+        let app_icon_big = appicon::create_large().unwrap_or(app_icon);
 
-        let wc = WNDCLASSW {
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: hinstance,
-            hIcon: app_icon,
+            hIcon: app_icon_big,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: HBRUSH(std::ptr::null_mut()),
             lpszMenuName: PCWSTR::null(),
             lpszClassName: class_name,
+            hIconSm: app_icon,
         };
-        RegisterClassW(&wc);
+        RegisterClassExW(&wc);
 
         let hwnd = match CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -733,7 +736,7 @@ fn main() {
             // The gear and the AI shortcut only raise a request; the detached
             // window itself lives outside the island and is driven here.
             if let Some(section) = app.settings_request.take() {
-                settings_ui::request(app, section, app_icon);
+                settings_ui::request(app, section, app_icon_big, app_icon);
             }
             settings_ui::tick(app);
             // The interface-scale slider rewrites `app.scale`. Rebuild the
@@ -908,6 +911,9 @@ fn main() {
         let _ = DestroyWindow(hwnd);
         drop(Box::from_raw(APP_PTR));
         let _ = DestroyIcon(app_icon);
+        if app_icon_big != app_icon {
+            let _ = DestroyIcon(app_icon_big);
+        }
     }
 }
 
