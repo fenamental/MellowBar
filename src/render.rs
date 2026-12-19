@@ -266,7 +266,13 @@ pub struct Renderer {
     /// Blurred desktop copy drawn under the translucent panel, in device
     /// pixels. `None` when the island is fully opaque or the capture failed.
     backdrop: Option<ID2D1Bitmap>,
+    /// Same bitmap as a brush, so the glass card can be filled with a rounded
+    /// rectangle without pushing a full-window layer.
+    backdrop_brush: Option<ID2D1BitmapBrush>,
     backdrop_dims: (u32, u32),
+    /// Cached frame/background of a window, blitted 1:1 before the controls.
+    bg_bitmap: Option<ID2D1Bitmap>,
+    bg_dims: (u32, u32),
     /// Desktop copy used to build the backdrop. Grown on demand, never shrunk.
     cap: Option<DesktopCapture>,
 }
@@ -387,7 +393,10 @@ impl Renderer {
                 cur_w: 0,
                 cur_h: 0,
                 backdrop: None,
+                backdrop_brush: None,
                 backdrop_dims: (0, 0),
+                bg_bitmap: None,
+                bg_dims: (0, 0),
                 cap: None,
             };
             r.brush.SetColor(&Color::WHITE.d2d());
@@ -565,7 +574,9 @@ impl Renderer {
                 .CreateBitmap(size, Some(rgba.as_ptr() as *const c_void), w * 4, &props as *const _)
             {
                 Ok(bmp) => {
+                    let brush = self.rt.CreateBitmapBrush(&bmp, None, None).ok();
                     self.backdrop = Some(bmp);
+                    self.backdrop_brush = brush;
                     self.backdrop_dims = (w, h);
                 }
                 Err(e) => log(&format!("backdrop: bitmap failed {:?}", e)),
@@ -596,10 +607,129 @@ impl Renderer {
         true
     }
 
+    /// Fill a rounded rectangle with the blurred desktop backdrop. The bitmap
+    /// is mapped onto the logical rectangle `(mx, my, mw, mh)` and clipped to
+    /// the rounded shape `(x, y, w, h)` by Direct2D itself, so no layer is
+    /// needed. Returns false when no capture is ready.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_backdrop_rrect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        mx: f32,
+        my: f32,
+        mw: f32,
+        mh: f32,
+        opacity: f32,
+    ) -> bool {
+        if !self.backdrop_on {
+            return false;
+        }
+        if self.backdrop_dims.0 == 0 || w <= 0.0 || h <= 0.0 || opacity <= 0.0 {
+            return false;
+        }
+        let Some(brush) = self.backdrop_brush.clone() else {
+            return false;
+        };
+        unsafe {
+            let (bw, bh) = (self.backdrop_dims.0 as f32, self.backdrop_dims.1 as f32);
+            let m = Matrix3x2 {
+                M11: mw / bw,
+                M12: 0.0,
+                M21: 0.0,
+                M22: mh / bh,
+                M31: mx,
+                M32: my,
+            };
+            brush.SetTransform(&m);
+            brush.SetOpacity(opacity.clamp(0.0, 1.0));
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+                radiusX: rad.min(w / 2.0),
+                radiusY: rad.min(h / 2.0),
+            };
+            let _ = self.rt.FillRoundedRectangle(&rr, &brush);
+        }
+        true
+    }
+
     /// Drop the captured backdrop, e.g. when the island becomes opaque again.
     pub fn clear_backdrop(&mut self) {
         self.backdrop = None;
+        self.backdrop_brush = None;
         self.backdrop_dims = (0, 0);
+    }
+
+    /// Device-pixel size of the render target.
+    pub fn pixel_dims(&self) -> (u32, u32) {
+        (self.w, self.h)
+    }
+
+    /// Copy the rendered frame (premultiplied BGRA) out of the backing DIB.
+    pub fn snapshot_pixels(&mut self, out: &mut Vec<u8>) {
+        let len = self.w as usize * self.h as usize * 4;
+        out.resize(len, 0);
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.bits_ptr, out.as_mut_ptr(), len);
+        }
+    }
+
+    /// Upload a cached window background as a bitmap, so subsequent frames can
+    /// blit it 1:1 instead of re-rasterising gradients, shadows and the blur.
+    pub fn set_bg_bitmap(&mut self, pixels: &[u8], w: u32, h: u32) {
+        if w == 0 || h == 0 || pixels.len() < (w * h * 4) as usize {
+            return;
+        }
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let size = D2D_SIZE_U { width: w, height: h };
+            match self.rt.CreateBitmap(
+                size,
+                Some(pixels.as_ptr() as *const c_void),
+                w * 4,
+                &props as *const _,
+            ) {
+                Ok(bmp) => {
+                    self.bg_bitmap = Some(bmp);
+                    self.bg_dims = (w, h);
+                }
+                Err(e) => log(&format!("bg bitmap failed {:?}", e)),
+            }
+        }
+    }
+
+    /// Blit the cached background over the whole frame. Returns false when no
+    /// cache has been uploaded.
+    pub fn draw_bg_bitmap(&mut self) -> bool {
+        if self.bg_dims.0 != self.w || self.bg_dims.1 != self.h {
+            return false;
+        }
+        let Some(bmp) = self.bg_bitmap.clone() else {
+            return false;
+        };
+        let lw = self.w as f32 / self.scale;
+        let lh = self.h as f32 / self.scale;
+        unsafe {
+            let dst = D2D_RECT_F { left: 0.0, top: 0.0, right: lw, bottom: lh };
+            let _ = self.rt.DrawBitmap(
+                &bmp,
+                Some(&dst),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+            );
+        }
+        true
     }
 
     /// Present the top `logical_w × logical_h` pixels of the frame and resize
@@ -649,6 +779,52 @@ impl Renderer {
     /// Logical size of the frame that is currently on screen.
     pub fn frame_logical(&self) -> (f32, f32) {
         (self.cur_w as f32 / self.scale, self.cur_h as f32 / self.scale)
+    }
+
+    /// Vertical gradient clipped to a rounded rectangle. Avoids pushing a
+    /// layer just to give a gradient-filled panel rounded corners.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rrect_vgradient(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        stops: &[(f32, Color)],
+    ) {
+        if w <= 0.0 || h <= 0.0 || stops.is_empty() {
+            return;
+        }
+        let Some(mut brush) = self.vgradient(stops) else { return };
+        unsafe {
+            brush.SetStartPoint(D2D_POINT_2F { x, y });
+            brush.SetEndPoint(D2D_POINT_2F { x, y: y + h });
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+                radiusX: rad.min(w / 2.0),
+                radiusY: rad.min(h / 2.0),
+            };
+            let _ = self.rt.FillRoundedRectangle(&rr, &brush);
+        }
+    }
+
+    /// Cheap rectangular clip for scrolling content; unlike `push_round_clip`
+    /// it does not allocate an intermediate layer.
+    pub fn push_axis_clip(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let rect = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+        unsafe {
+            self.rt.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_axis_clip(&mut self) {
+        unsafe {
+            self.rt.PopAxisAlignedClip();
+        }
     }
 
     /// Fill a rectangle with a vertical gradient. Stop positions are relative to
@@ -806,12 +982,10 @@ impl Renderer {
         }
     }
 
+    // BindDC is deliberately done once in `new`: rebinding before every frame
+    // made Direct2D's BeginDraw take ~2 ms on each frame.
     pub fn begin(&mut self) {
         unsafe {
-            let rect = RECT { left: 0, top: 0, right: self.w as i32, bottom: self.h as i32 };
-            if let Err(e) = self.rt.BindDC(self.hdc, &rect) {
-                log(&format!("BindDC failed: {:?}", e));
-            }
             self.rt.BeginDraw();
             self.transforms.clear();
             let clear = Color::rgba(0x000000, 0.0).d2d();

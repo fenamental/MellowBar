@@ -25,12 +25,16 @@ use crate::system::{self, IslandShape, IslandSkin, IslandTheme, TimeFormat};
 use crate::ui;
 use crate::update::{self, State};
 
-pub const W: f32 = 1100.0;
-pub const H: f32 = 716.0;
+pub const W: f32 = 960.0;
+pub const H: f32 = 640.0;
+/// The window is rendered this much larger than its layout grid, so every
+/// label, control and icon reads comfortably at a normal viewing distance.
+/// The window itself stays around 1250×830 px on a 1440p display.
+pub const ZOOM: f32 = 1.3;
 const MARGIN: f32 = 18.0;
 const CARD_W: f32 = W - MARGIN * 2.0;
 const CARD_H: f32 = H - MARGIN * 2.0;
-const SIDEBAR_W: f32 = 268.0;
+const SIDEBAR_W: f32 = 250.0;
 const HEADER_H: f32 = 78.0;
 const CONTENT_X: f32 = MARGIN + SIDEBAR_W + 30.0;
 const CONTENT_W: f32 = W - MARGIN * 2.0 - SIDEBAR_W - 60.0;
@@ -38,6 +42,19 @@ const CONTENT_TOP: f32 = 162.0;
 const CONTENT_BOTTOM: f32 = H - MARGIN - 16.0;
 const CONTENT_H: f32 = CONTENT_BOTTOM - CONTENT_TOP;
 const GAP: f32 = 14.0;
+
+/// Zoom for the settings window at the current system DPI: 130 % by default,
+/// shrunk only if that would make the window taller/wider than the screen.
+fn fit_zoom(dpi: f32) -> f32 {
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) } as f32;
+    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) } as f32;
+    if sw <= 0.0 || sh <= 0.0 {
+        return ZOOM;
+    }
+    let fit_w = (sw - 40.0) / (W * dpi);
+    let fit_h = (sh - 90.0) / (H * dpi);
+    ZOOM.min(fit_w).min(fit_h).clamp(0.8, ZOOM)
+}
 
 const ACCENTS: [u32; 10] = [
     0xFF9F0A, 0xF5F5F7, 0xFF453A, 0xFF6FB5, 0xBF5AF2, 0x5E5CE6, 0x0A84FF, 0x64D2FF,
@@ -248,7 +265,7 @@ const ENTRIES: &[Entry] = &[
     Entry { title: "Проверить обновления", section: Section::Updates, keys: "проверить обновление github релиз" },
     Entry { title: "Источник сборок", section: Section::Updates, keys: "репозиторий github источник update_repo" },
     Entry { title: "GitHub", section: Section::About, keys: "github ссылка исходники репозиторий" },
-    Entry { title: "Лицензия", section: Section::About, keys: "лицензия mit код" },
+    Entry { title: "Лицензия", section: Section::About, keys: "лицензия gpl код" },
 ];
 
 #[derive(Clone, Copy)]
@@ -407,6 +424,12 @@ pub struct SettingsUi {
     /// Set when the captured wallpaper behind the window is stale.
     backdrop_dirty: bool,
     backdrop_ok: bool,
+    /// Bumped whenever the captured backdrop changes, part of the frame-cache key.
+    backdrop_gen: u32,
+    /// Cached static frame (shadows, frosted glass, sidebar) blitted each frame.
+    bg_valid: bool,
+    bg_key: u64,
+    bg_pixels: Vec<u8>,
     section: Section,
     scroll: f32,
     scroll_target: f32,
@@ -462,6 +485,10 @@ impl SettingsUi {
             seg_anims: Vec::new(),
             backdrop_dirty: true,
             backdrop_ok: false,
+            backdrop_gen: 0,
+            bg_valid: false,
+            bg_key: 0,
+            bg_pixels: Vec::new(),
             section: Section::General,
             scroll: 0.0,
             scroll_target: 0.0,
@@ -514,6 +541,7 @@ impl SettingsUi {
                 self.renderer = Some(r);
                 self.scale = scale;
                 self.backdrop_dirty = true;
+                self.bg_valid = false;
                 self.dirty = true;
             }
         }
@@ -553,6 +581,7 @@ impl SettingsUi {
     /// after a drag and when the user flips the window blur switch.
     fn refresh_backdrop(&mut self) {
         self.backdrop_dirty = false;
+        self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
         let Some(mut r) = self.renderer.take() else {
             return;
         };
@@ -601,11 +630,52 @@ impl SettingsUi {
         // A barely visible scale gives the window a soft materialise instead of
         // a flat opacity ramp.
         let k = 1.0 - 0.028 * (1.0 - ease);
-        r.begin();
+        let p = palette_animated(self.accent_cur, self.theme_t);
+        let veil = if app.settings.window_blur {
+            app.settings.window_opacity as f32 / 100.0
+        } else {
+            1.0
+        };
+        let frosted = self.backdrop_ok;
+        let key = self.bg_key(&p, frosted, veil);
+        let mut cached = self.bg_valid && key == self.bg_key;
+        if cached {
+            r.begin();
+            cached = r.draw_bg_bitmap();
+        }
+        if !cached {
+            // Render the static frame alone once, remember its pixels and keep
+            // them as a bitmap. Every following frame starts with a 1:1 blit
+            // instead of re-rasterising the glass, gradients and shadow.
+            r.begin();
+            if k < 0.9999 {
+                r.push_transform(W * 0.5 * (1.0 - k), H * 0.5 * (1.0 - k), k);
+            }
+            self.frame(&mut r, &p, frosted, veil);
+            if k < 0.9999 {
+                r.pop_transform();
+            }
+            r.end();
+            r.snapshot_pixels(&mut self.bg_pixels);
+            let (pw, ph) = r.pixel_dims();
+            r.set_bg_bitmap(&self.bg_pixels, pw, ph);
+            self.bg_valid = true;
+            self.bg_key = key;
+            r.begin();
+            if !r.draw_bg_bitmap() {
+                if k < 0.9999 {
+                    r.push_transform(W * 0.5 * (1.0 - k), H * 0.5 * (1.0 - k), k);
+                }
+                self.frame(&mut r, &p, frosted, veil);
+                if k < 0.9999 {
+                    r.pop_transform();
+                }
+            }
+        }
         if k < 0.9999 {
             r.push_transform(W * 0.5 * (1.0 - k), H * 0.5 * (1.0 - k), k);
         }
-        self.draw(&mut r, app);
+        self.draw_controls(&mut r, app, &p);
         if k < 0.9999 {
             r.pop_transform();
         }
@@ -615,6 +685,25 @@ impl SettingsUi {
         }
         self.renderer = Some(r);
         self.dirty = false;
+    }
+
+    /// Hash of everything the static frame depends on.
+    fn bg_key(&self, p: &Pal, frosted: bool, veil: f32) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut add = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        for c in [p.bg0, p.bg1, p.side, p.line, p.text, p.accent] {
+            for f in [c.r, c.g, c.b, c.a] {
+                add(f.to_bits() as u64);
+            }
+        }
+        add(p.light as u64);
+        add(frosted as u64);
+        add(veil.to_bits() as u64);
+        add(self.backdrop_gen as u64);
+        h
     }
 
     fn hit(&mut self, hit: Hit, rect: Rect) {
@@ -769,7 +858,7 @@ pub fn snapshots(dir: &str, app: &mut App) {
     let nickname = std::mem::take(&mut app.settings.nickname);
 
     let _ = std::fs::create_dir_all(dir);
-    let scale = 2.0;
+    let scale = 2.3;
     let Ok(mut r) = Renderer::new(W, H, scale) else {
         return;
     };
@@ -855,9 +944,10 @@ pub fn request(app: &mut App, section: SettingsSection, icon: HICON) {
         }
         let ui = &mut *UI;
         APP = app as *mut App;
-        // The settings window follows the system DPI only: the island's own
-        // interface scale should not make the control panel enormous.
-        let scale = (GetDpiForSystem() as f32 / 96.0).clamp(1.0, 2.6);
+        // The settings window follows the system DPI only (times its own zoom):
+        // the island's interface scale should not make the panel enormous.
+        let dpi = (GetDpiForSystem() as f32 / 96.0).clamp(1.0, 2.6);
+        let scale = dpi * fit_zoom(dpi);
         ui.ensure_renderer(scale);
 
         let mut fresh = false;
@@ -1083,7 +1173,14 @@ pub fn tick(app: &mut App) {
             ui.dirty = true;
         }
         if ui.dirty {
+            let started = Instant::now();
             ui.render(app);
+            // Keep animations smooth without pegging a core: the software
+            // renderer is paced to roughly 90 fps.
+            let budget = Duration::from_millis(11);
+            if let Some(rest) = budget.checked_sub(started.elapsed()) {
+                std::thread::sleep(rest);
+            }
         }
     }
 }
@@ -2007,7 +2104,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         }
         WM_DPICHANGED => {
             let dpi = (w.0 & 0xFFFF) as f32;
-            let scale = (dpi / 96.0).clamp(1.0, 2.6);
+            let factor = (dpi / 96.0).clamp(1.0, 2.6);
+            let scale = factor * fit_zoom(factor);
             ui.scale = scale;
             ui.renderer = None;
             ui.ensure_renderer(scale);
@@ -2029,20 +2127,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 }
 
 impl SettingsUi {
+    /// Full uncached render, used by the snapshot generator.
     fn draw(&mut self, r: &mut Renderer, app: &mut App) {
-        self.hits.clear();
-        self.text_hits.clear();
         let p = palette_animated(self.accent_cur, self.theme_t);
-        r.ensure_avatar(LOGO_KEY, Some(LOGO));
-        r.ensure_avatar(LOGO_MARK_KEY, Some(LOGO_MARK));
         let veil = if app.settings.window_blur {
             app.settings.window_opacity as f32 / 100.0
         } else {
             1.0
         };
         self.frame(r, &p, self.backdrop_ok, veil);
-        self.title_bar(r, &p, app);
-        self.sidebar(r, &p, app);
+        self.draw_controls(r, app, &p);
+    }
+
+    /// Everything drawn over the cached frame: header, sidebar, page, modal.
+    fn draw_controls(&mut self, r: &mut Renderer, app: &mut App, p: &Pal) {
+        self.hits.clear();
+        self.text_hits.clear();
+        r.ensure_avatar(LOGO_KEY, Some(LOGO));
+        r.ensure_avatar(LOGO_MARK_KEY, Some(LOGO_MARK));
+        self.title_bar(r, p, app);
+        self.sidebar(r, p, app);
 
         let now = Instant::now();
         if let Some(until) = self.quit_armed {
@@ -2083,20 +2187,19 @@ impl SettingsUi {
         }
 
         // ---- scrollable body ------------------------------------------------
-        r.push_round_clip(
+        // A plain rectangular clip is enough here and avoids a layer.
+        r.push_axis_clip(
             CONTENT_X - 8.0,
             CONTENT_TOP - 6.0,
             CONTENT_W + 30.0,
             CONTENT_H + 12.0,
-            10.0,
-            1.0,
         );
         let bottom = if !self.search.trim().is_empty() {
             self.search_view(r, &pc, app)
         } else {
             self.section_body(r, &pc, app)
         };
-        r.pop_round_clip();
+        r.pop_axis_clip();
 
         // `bottom` is in scrolled coordinates, so add the current scroll back
         // to get the full content height. Without it the maximum shrank as the
@@ -2106,13 +2209,13 @@ impl SettingsUi {
             self.scroll = self.max_scroll;
         }
         self.scroll_target = self.scroll_target.clamp(0.0, self.max_scroll);
-        self.scrollbar(r, &p);
+        self.scrollbar(r, p);
 
         if self.picker.is_some() {
             // The modal owns the pointer: drop every hit that belongs to the
             // page behind it so nothing can be clicked through the veil.
             self.hits.clear();
-            self.picker_view(r, &p, app);
+            self.picker_view(r, p, app);
         }
     }
 
@@ -2131,32 +2234,57 @@ impl SettingsUi {
                 Color::rgba(0x000000, if p.light { a * 1.6 } else { a }),
             );
         }
-        r.push_round_clip(MARGIN, MARGIN, CARD_W, CARD_H, 20.0, 1.0);
         // Frosted desktop first, then the deep dark veil on top. The veil
         // alpha is the "Прозрачность окна" setting, so the wallpaper stays
         // visible through a blurred, tinted glass instead of a flat panel.
-        // The capture covers the whole window rect, so drawing it at the whole
-        // rect keeps the wallpaper aligned with the desktop behind the glass.
-        let frosted = blur && r.draw_backdrop(0.0, 0.0, W, H, 1.0);
+        // Both fills are rounded rectangles drawn directly: no full-window
+        // clip layer, which keeps software Direct2D fast on every frame.
+        // The capture covers the whole window rect, so mapping it to the
+        // whole rect keeps the wallpaper aligned with the desktop behind it.
+        let frosted = blur
+            && r.fill_backdrop_rrect(
+                MARGIN,
+                MARGIN,
+                CARD_W,
+                CARD_H,
+                20.0,
+                0.0,
+                0.0,
+                W,
+                H,
+                1.0,
+            );
         let top = if frosted { p.bg0.with_a(veil) } else { p.bg0 };
         let bottom = if frosted { p.bg1.with_a(veil) } else { p.bg1 };
-        r.fill_vgradient(
+        r.fill_rrect_vgradient(
             MARGIN,
             MARGIN,
             CARD_W,
             CARD_H,
+            20.0,
             &[(0.0, top), (1.0, bottom)],
         );
         // A glass highlight under the top edge gives the panel depth.
-        r.fill_vgradient(
+        r.fill_rrect_vgradient(
             MARGIN + 1.0,
             MARGIN + 1.0,
             CARD_W - 2.0,
             140.0,
+            19.0,
             &[(0.0, p.ov(0.035)), (1.0, p.ov(0.0))],
         );
-        r.fill_rect(MARGIN, MARGIN + HEADER_H, SIDEBAR_W, CARD_H - HEADER_H, p.side);
-        r.pop_round_clip();
+        // Sidebar: square at the top, rounded at the card's bottom-left corner.
+        r.fill_rrect_corners(
+            MARGIN,
+            MARGIN + HEADER_H,
+            SIDEBAR_W,
+            CARD_H - HEADER_H,
+            0.0,
+            0.0,
+            0.0,
+            20.0,
+            p.side,
+        );
         r.stroke_rrect(
             MARGIN + 0.5,
             MARGIN + 0.5,
@@ -2189,25 +2317,25 @@ impl SettingsUi {
         let mx = MARGIN + 20.0;
         let my = MARGIN + 15.0;
         let tile = 38.0;
-        r.push_round_clip(mx, my, tile, tile, 11.0, 1.0);
-        r.fill_vgradient(
+        r.fill_rrect_vgradient(
             mx,
             my,
             tile,
             tile,
+            11.0,
             &[
                 (0.0, Color::rgb(0x2C2C36)),
                 (1.0, Color::rgb(0x101014)),
             ],
         );
-        r.fill_vgradient(
+        r.fill_rrect_vgradient(
             mx,
             my,
             tile,
             tile * 0.55,
+            11.0,
             &[(0.0, Color::rgba(0xFFFFFF, 0.10)), (1.0, Color::rgba(0xFFFFFF, 0.0))],
         );
-        r.pop_round_clip();
         r.stroke_rrect(
             mx + 0.5,
             my + 0.5,
@@ -2349,7 +2477,7 @@ impl SettingsUi {
         }
         self.search_scroll = self.search_scroll.clamp(0.0, (full_w - text_w + 6.0).max(0.0));
 
-        r.push_round_clip(text_x, sy + 2.0, text_w, sh - 4.0, 6.0, 1.0);
+        r.push_axis_clip(text_x, sy + 2.0, text_w, sh - 4.0);
         if self.search_active && !value.is_empty() {
             let (a0, b0) = self.search_sel.range();
             for (rx, ry, rw, rh) in r.text_selection_rects(
@@ -2393,7 +2521,7 @@ impl SettingsUi {
                 p.accent,
             );
         }
-        r.pop_round_clip();
+        r.pop_axis_clip();
         self.hit(search, Rect::new(sx, sy, sw, sh));
 
         // ---- navigation -----------------------------------------------------
@@ -3469,38 +3597,42 @@ impl SettingsUi {
         let sy = y + 58.0;
         let sw = w - 32.0;
         let sh = 236.0;
-        r.push_round_clip(sx, sy, sw, sh, 13.0, 1.0);
-        r.fill_vgradient(
+        // Rounded stage painted as a rounded gradient, then plain rectangular
+        // clipping for the lights and the island: no layer is needed, and the
+        // lights are kept clear of the rounded corners.
+        r.fill_rrect_vgradient(
             sx,
             sy,
             sw,
             sh,
+            13.0,
             &[
                 (0.0, Color::rgb(0x1A2440)),
                 (0.55, Color::rgb(0x101528)),
                 (1.0, Color::rgb(0x080A11)),
             ],
         );
+        r.push_axis_clip(sx, sy, sw, sh);
         // Soft wallpaper lights, so the frosted island has something to blur.
         r.fill_ellipse(
-            sx + sw * 0.20,
-            sy + sh * 0.30,
-            sw * 0.26,
-            sh * 0.46,
+            sx + sw * 0.24,
+            sy + sh * 0.36,
+            sw * 0.20,
+            sh * 0.40,
             p.accent.with_a(0.18),
         );
         r.fill_ellipse(
             sx + sw * 0.82,
-            sy + sh * 0.72,
-            sw * 0.24,
-            sh * 0.34,
+            sy + sh * 0.74,
+            sw * 0.16,
+            sh * 0.30,
             Color::rgba(0x7A6CFF, 0.12),
         );
         r.fill_ellipse(
-            sx + sw * 0.55,
+            sx + sw * 0.56,
             sy + sh * 0.92,
-            sw * 0.35,
-            sh * 0.30,
+            sw * 0.30,
+            sh * 0.26,
             Color::rgba(0x2CC7FF, 0.07),
         );
         // A dim faux window makes the island read as a desktop overlay.
@@ -3564,7 +3696,7 @@ impl SettingsUi {
         app.hits = saved_hits;
         app.mixer_sliders = saved_mix;
 
-        r.pop_round_clip();
+        r.pop_axis_clip();
         r.stroke_rrect(sx + 0.5, sy + 0.5, sw - 1.0, sh - 1.0, 12.5, 1.0, p.line, false);
         y + h + GAP
     }
@@ -5028,7 +5160,7 @@ impl SettingsUi {
             cy,
             w,
             "Лицензия",
-            "MIT — используйте, меняйте и распространяйте.",
+            "GPL-3.0: свободное ПО; производные работы — под той же лицензией.",
             "Открыть",
             Hit::License,
             false,
