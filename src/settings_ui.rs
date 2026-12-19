@@ -19,8 +19,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{self, AiField, App, Sel, SettingsSection, Tab};
+use crate::backdrop;
 use crate::render::{Align, Color, Renderer};
 use crate::system::{self, IslandShape, IslandSkin, IslandTheme, TimeFormat};
+use crate::ui;
 use crate::update::{self, State};
 
 pub const W: f32 = 1100.0;
@@ -28,19 +30,26 @@ pub const H: f32 = 716.0;
 const MARGIN: f32 = 18.0;
 const CARD_W: f32 = W - MARGIN * 2.0;
 const CARD_H: f32 = H - MARGIN * 2.0;
-const SIDEBAR_W: f32 = 272.0;
-const HEADER_H: f32 = 82.0;
-const CONTENT_X: f32 = MARGIN + SIDEBAR_W + 32.0;
-const CONTENT_W: f32 = W - MARGIN * 2.0 - SIDEBAR_W - 66.0;
-const CONTENT_TOP: f32 = 168.0;
+const SIDEBAR_W: f32 = 268.0;
+const HEADER_H: f32 = 78.0;
+const CONTENT_X: f32 = MARGIN + SIDEBAR_W + 30.0;
+const CONTENT_W: f32 = W - MARGIN * 2.0 - SIDEBAR_W - 60.0;
+const CONTENT_TOP: f32 = 162.0;
 const CONTENT_BOTTOM: f32 = H - MARGIN - 16.0;
 const CONTENT_H: f32 = CONTENT_BOTTOM - CONTENT_TOP;
-const GAP: f32 = 16.0;
+const GAP: f32 = 14.0;
 
 const ACCENTS: [u32; 10] = [
     0xFF9F0A, 0xF5F5F7, 0xFF453A, 0xFF6FB5, 0xBF5AF2, 0x5E5CE6, 0x0A84FF, 0x64D2FF,
     0x30D158, 0xFFD60A,
 ];
+
+/// Full brand mark, shown on the About hero.
+const LOGO: &[u8] = include_bytes!("../assets/logo.png");
+/// Cropped mark that stays readable in the title bar and the sidebar footer.
+const LOGO_MARK: &[u8] = include_bytes!("../assets/logo_mark.png");
+const LOGO_KEY: &str = "asset:mellowbar-logo";
+const LOGO_MARK_KEY: &str = "asset:mellowbar-logo-mark";
 
 const ISLAND_COLORS: [Option<u32>; 12] = [
     None,
@@ -135,6 +144,8 @@ enum Toggle {
     Dock,
     Agent,
     Confirm,
+    IslandBlur,
+    WindowBlur,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -145,6 +156,7 @@ enum Slider {
     Eq,
     OpenDelay,
     CloseDelay,
+    WindowOpacity,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -205,6 +217,9 @@ const ENTRIES: &[Entry] = &[
     Entry { title: "Размер интерфейса", section: Section::Appearance, keys: "размер масштаб текст крупнее scale" },
     Entry { title: "Ширина острова", section: Section::Appearance, keys: "ширина панель размер" },
     Entry { title: "Прозрачность", section: Section::Appearance, keys: "прозрачность стекло размытие opacity" },
+    Entry { title: "Размытие фона", section: Section::Appearance, keys: "размытие блюр фон стекло blur" },
+    Entry { title: "Прозрачность окна", section: Section::Appearance, keys: "прозрачность окно настройки стекло" },
+    Entry { title: "Размытие окна", section: Section::Appearance, keys: "размытие окно настройки блюр" },
     Entry { title: "Тема острова", section: Section::Appearance, keys: "тема тёмная светлая система оформление" },
     Entry { title: "Цвет острова", section: Section::Appearance, keys: "цвет фон палитра остров" },
     Entry { title: "Акцентный цвет", section: Section::Appearance, keys: "акцент цвет кнопки выделение" },
@@ -258,6 +273,42 @@ impl Pal {
             Color::rgba(0xFFFFFF, a)
         }
     }
+
+    /// Same palette with every alpha scaled, used by the page transition.
+    fn faded(self, k: f32) -> Pal {
+        let k = k.clamp(0.0, 1.0);
+        let f = |c: Color| c.with_a(c.a * k);
+        Pal {
+            bg0: f(self.bg0),
+            bg1: f(self.bg1),
+            side: f(self.side),
+            card: f(self.card),
+            line: f(self.line),
+            text: f(self.text),
+            muted: f(self.muted),
+            dim: f(self.dim),
+            light: self.light,
+            accent: f(self.accent),
+            accent_text: f(self.accent_text),
+        }
+    }
+
+    fn mix_pal(self, other: Pal, t: f32) -> Pal {
+        let t = t.clamp(0.0, 1.0);
+        Pal {
+            bg0: mix(self.bg0, other.bg0, t),
+            bg1: mix(self.bg1, other.bg1, t),
+            side: mix(self.side, other.side, t),
+            card: mix(self.card, other.card, t),
+            line: mix(self.line, other.line, t),
+            text: mix(self.text, other.text, t),
+            muted: mix(self.muted, other.muted, t),
+            dim: mix(self.dim, other.dim, t),
+            light: if t > 0.5 { other.light } else { self.light },
+            accent: mix(self.accent, other.accent, t),
+            accent_text: mix(self.accent_text, other.accent_text, t),
+        }
+    }
 }
 
 fn luminance(hex: u32) -> f32 {
@@ -267,13 +318,7 @@ fn luminance(hex: u32) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-fn palette(app: &App) -> Pal {
-    let light = match app.settings.theme {
-        IslandTheme::Dark => false,
-        IslandTheme::Light => true,
-        IslandTheme::Auto => app.system_light,
-    };
-    let accent = Color::rgb(app.settings.accent_color);
+fn palette_for(light: bool, accent: Color) -> Pal {
     let (h, s, v) = accent.to_hsv();
     let accent_text = if light {
         Color::from_hsv(h, s, (v * 0.74).min(0.72))
@@ -283,32 +328,38 @@ fn palette(app: &App) -> Pal {
     if light {
         Pal {
             bg0: Color::rgb(0xFBFBFD),
-            bg1: Color::rgb(0xF0F0F4),
-            side: Color::rgba(0x000000, 0.025),
-            card: Color::rgb(0xFFFFFF),
-            line: Color::rgba(0x000000, 0.08),
-            text: Color::rgb(0x18181C),
-            muted: Color::rgba(0x000000, 0.58),
-            dim: Color::rgba(0x000000, 0.38),
+            bg1: Color::rgb(0xEFF0F5),
+            side: Color::rgba(0x000000, 0.022),
+            card: Color::rgba(0xFFFFFF, 0.72),
+            line: Color::rgba(0x000000, 0.085),
+            text: Color::rgb(0x151519),
+            muted: Color::rgba(0x000000, 0.56),
+            dim: Color::rgba(0x000000, 0.36),
             light: true,
             accent,
             accent_text,
         }
     } else {
         Pal {
-            bg0: Color::rgb(0x1B1B20),
-            bg1: Color::rgb(0x131316),
-            side: Color::rgba(0xFFFFFF, 0.018),
-            card: Color::rgba(0xFFFFFF, 0.045),
-            line: Color::rgba(0xFFFFFF, 0.075),
-            text: Color::rgb(0xF4F4F7),
-            muted: Color::rgb(0x9B9BA4),
-            dim: Color::rgb(0x6E6E78),
+            bg0: Color::rgb(0x14141A),
+            bg1: Color::rgb(0x0A0A0D),
+            side: Color::rgba(0xFFFFFF, 0.014),
+            card: Color::rgba(0xFFFFFF, 0.038),
+            line: Color::rgba(0xFFFFFF, 0.072),
+            text: Color::rgb(0xF7F7FA),
+            muted: Color::rgba(0xFFFFFF, 0.58),
+            dim: Color::rgba(0xFFFFFF, 0.34),
             light: false,
             accent,
             accent_text,
         }
     }
+}
+
+fn palette_animated(accent: Color, theme_t: f32) -> Pal {
+    let dark = palette_for(false, accent);
+    let light = palette_for(true, accent);
+    dark.mix_pal(light, theme_t.clamp(0.0, 1.0))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -333,6 +384,24 @@ pub struct SettingsUi {
     renderer: Option<Renderer>,
     open: bool,
     scaled: bool,
+    /// Window intro/outro progress (0 = hidden, 1 = fully shown).
+    open_t: f32,
+    closing: bool,
+    /// Cross-fade of the page body after a nav click.
+    page_t: f32,
+    /// Animated y of the active nav pill, and its visibility.
+    nav_y: f32,
+    nav_a: f32,
+    /// Animated theme mix (0 = dark, 1 = light) and accent colour.
+    theme_t: f32,
+    accent_cur: Color,
+    slider_anims: Vec<(Slider, f32)>,
+    /// Animated selection index of each segmented control, keyed by its first
+    /// hit. Stores an index, not a fraction, so switching pages slides the pill.
+    seg_anims: Vec<(Hit, f32)>,
+    /// Set when the captured wallpaper behind the window is stale.
+    backdrop_dirty: bool,
+    backdrop_ok: bool,
     section: Section,
     scroll: f32,
     scroll_target: f32,
@@ -376,6 +445,17 @@ impl SettingsUi {
             renderer: None,
             open: false,
             scaled: false,
+            open_t: 0.0,
+            closing: false,
+            page_t: 1.0,
+            nav_y: -1.0,
+            nav_a: 1.0,
+            theme_t: 0.0,
+            accent_cur: Color::rgb(0x0A84FF),
+            slider_anims: Vec::new(),
+            seg_anims: Vec::new(),
+            backdrop_dirty: true,
+            backdrop_ok: false,
             section: Section::General,
             scroll: 0.0,
             scroll_target: 0.0,
@@ -416,6 +496,7 @@ impl SettingsUi {
             self.scroll = 0.0;
             self.scroll_target = 0.0;
             self.max_scroll = 0.0;
+            self.page_t = 0.0;
             self.toggle_anims.clear();
             self.search_active = false;
         }
@@ -427,34 +508,105 @@ impl SettingsUi {
             if let Ok(r) = Renderer::new(W, H, scale) {
                 self.renderer = Some(r);
                 self.scale = scale;
+                self.backdrop_dirty = true;
                 self.dirty = true;
             }
         }
     }
 
     fn close(&mut self, app: &mut App) {
-        if !self.hwnd.0.is_null() {
-            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        if !self.open || self.closing {
+            return;
         }
-        self.open = false;
+        // Fade out instead of disappearing in a single frame. The window stays
+        // alive (and keeps input) until `tick` finishes the outro.
+        self.closing = true;
         self.picker = None;
-        self.search.clear();
         self.search_active = false;
-        self.preview_open = false;
+        self.dragging = false;
+        self.press = None;
         app.unfocus_ai();
-        app.dialog_open = false;
         app.dirty = true;
+        self.dirty = true;
+    }
+
+    fn theme_target(&self, app: &App) -> f32 {
+        match app.settings.theme {
+            IslandTheme::Dark => 0.0,
+            IslandTheme::Light => 1.0,
+            IslandTheme::Auto => {
+                if app.system_light {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    /// Re-capture the desktop behind the window and blur it. Called on open,
+    /// after a drag and when the user flips the window blur switch.
+    fn refresh_backdrop(&mut self) {
+        self.backdrop_dirty = false;
+        let Some(mut r) = self.renderer.take() else {
+            return;
+        };
+        if self.hwnd.0.is_null() {
+            self.renderer = Some(r);
+            return;
+        }
+        let app = unsafe {
+            if APP.is_null() {
+                None
+            } else {
+                Some(&*APP)
+            }
+        };
+        let blur_on = app.map(|a| a.settings.window_blur).unwrap_or(true);
+        if !blur_on {
+            r.clear_backdrop();
+            self.backdrop_ok = false;
+            self.renderer = Some(r);
+            return;
+        }
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_err() {
+            self.renderer = Some(r);
+            return;
+        }
+        let w = (rc.right - rc.left).max(8) as u32;
+        let h = (rc.bottom - rc.top).max(8) as u32;
+        let scale = r.scale();
+        let cw = ((W * 0.24) * scale).round().max(8.0) as u32;
+        let ch = ((H * 0.24) * scale).round().max(8.0) as u32;
+        if let Some((src, stride)) = r.capture_scaled(rc.left, rc.top, w, h, cw, ch) {
+            let sigma = 14.0 * scale * 0.24;
+            let img = backdrop::blur(src, stride, cw as usize, ch as usize, sigma);
+            r.set_backdrop(&img, cw, ch);
+            self.backdrop_ok = true;
+        }
+        self.renderer = Some(r);
     }
 
     fn render(&mut self, app: &mut App) {
         let Some(mut r) = self.renderer.take() else {
             return;
         };
+        let ease = ease_out(self.open_t);
+        // A barely visible scale gives the window a soft materialise instead of
+        // a flat opacity ramp.
+        let k = 1.0 - 0.028 * (1.0 - ease);
         r.begin();
+        if k < 0.9999 {
+            r.push_transform(W * 0.5 * (1.0 - k), H * 0.5 * (1.0 - k), k);
+        }
         self.draw(&mut r, app);
+        if k < 0.9999 {
+            r.pop_transform();
+        }
         r.end();
         if !self.hwnd.0.is_null() {
-            r.present_size(self.hwnd, W, H);
+            r.present_faded_size(self.hwnd, W, H, ease);
         }
         self.renderer = Some(r);
         self.dirty = false;
@@ -502,6 +654,55 @@ impl SettingsUi {
             }
         }
         self.toggle_anims[i].1 = value;
+        value
+    }
+
+    /// Eased slider position. The value itself is committed immediately, the
+    /// knob and the accent fill catch up over a few frames.
+    fn slider_anim(&mut self, slider: Slider, target: f32) -> f32 {
+        let target = target.clamp(0.0, 1.0);
+        let Some(i) = self.slider_anims.iter().position(|(s, _)| *s == slider) else {
+            self.slider_anims.push((slider, target));
+            return target;
+        };
+        let dt = self.dt;
+        let mut value = self.slider_anims[i].1;
+        if dt <= 0.0 || (value - target).abs() < 0.001 {
+            value = target;
+        } else {
+            let k = 1.0 - (-dt / 0.06).exp();
+            value += (target - value) * k;
+            if (target - value).abs() < 0.004 {
+                value = target;
+            } else {
+                self.dirty = true;
+            }
+        }
+        self.slider_anims[i].1 = value;
+        value
+    }
+
+    /// Eased selected index of a segmented control. `-1` means "nothing
+    /// selected", so the sliding pill can fade out instead of jumping.
+    fn seg_anim(&mut self, key: Hit, target: f32) -> f32 {
+        let Some(i) = self.seg_anims.iter().position(|(h, _)| *h == key) else {
+            self.seg_anims.push((key, target));
+            return target;
+        };
+        let dt = self.dt;
+        let mut value = self.seg_anims[i].1;
+        if dt <= 0.0 || (value - target).abs() < 0.001 {
+            value = target;
+        } else {
+            let k = 1.0 - (-dt / 0.095).exp();
+            value += (target - value) * k;
+            if (target - value).abs() < 0.004 {
+                value = target;
+            } else {
+                self.dirty = true;
+            }
+        }
+        self.seg_anims[i].1 = value;
         value
     }
 }
@@ -568,6 +769,7 @@ pub fn snapshots(dir: &str, app: &mut App) {
         ui.open = true;
         if section == Section::Appearance {
             ui.preview_open = true;
+            ui.preview_t = 1.0;
         }
         r.begin();
         ui.draw(&mut r, app);
@@ -575,6 +777,25 @@ pub fn snapshots(dir: &str, app: &mut App) {
         let path = format!("{}\\{}.png", dir, name);
         r.save_png(&path, Some(Color::rgb(0x1B1B1D)));
     }
+
+    // The lower half of the Appearance page: glass switches and the holiday
+    // card. Two passes, because the maximum scroll is measured while drawing.
+    let mut ui = SettingsUi::blank();
+    ui.section = Section::Appearance;
+    ui.scale = scale;
+    ui.open = true;
+    ui.preview_open = true;
+    ui.preview_t = 1.0;
+    r.begin();
+    ui.draw(&mut r, app);
+    r.end();
+    ui.scroll = ui.max_scroll;
+    ui.scroll_target = ui.scroll;
+    r.begin();
+    ui.draw(&mut r, app);
+    r.end();
+    let path = format!("{}\\settings_appearance_bottom.png", dir);
+    r.save_png(&path, Some(Color::rgb(0x1B1B1D)));
 
     // The program picker on top of the Apps page.
     let mut ui = SettingsUi::blank();
@@ -661,6 +882,7 @@ pub fn request(app: &mut App, section: SettingsSection, icon: HICON) {
 
         ui.open = true;
         ui.scaled = false;
+        ui.closing = false;
         ui.section = Section::from_request(section);
         ui.scroll = 0.0;
         ui.scroll_target = 0.0;
@@ -674,18 +896,35 @@ pub fn request(app: &mut App, section: SettingsSection, icon: HICON) {
         ui.hover = None;
         ui.preview_open = false;
         ui.preview_t = 0.0;
+        ui.page_t = 1.0;
+        ui.nav_y = -1.0;
+        ui.nav_a = 1.0;
+        ui.open_t = 0.0;
+        ui.theme_t = ui.theme_target(app);
+        ui.accent_cur = Color::rgb(app.settings.accent_color);
+        ui.toggle_anims.clear();
+        ui.slider_anims.clear();
+        ui.seg_anims.clear();
+        ui.backdrop_dirty = true;
+        ui.backdrop_ok = false;
         ui.dirty = true;
         ui.last = Instant::now();
         ui.next_blink = Instant::now();
+
+        // Let the desktop capture skip this window, so dragging it never
+        // freezes its own reflection into the frosted background.
+        let _ = SetWindowDisplayAffinity(ui.hwnd, WDA_EXCLUDEFROMCAPTURE);
 
         app.dialog_open = true;
         app.unfocus_ai();
         app.set_expanded(false);
 
+        // Capture while the HWND is still hidden, then show the finished frame.
+        ui.refresh_backdrop();
+        ui.render(app);
         let _ = ShowWindow(ui.hwnd, SW_SHOW);
         let _ = SetForegroundWindow(ui.hwnd);
         let _ = SetFocus(ui.hwnd);
-        ui.render(app);
     }
 }
 
@@ -701,6 +940,86 @@ pub fn tick(app: &mut App) {
         let now = Instant::now();
         ui.dt = now.duration_since(ui.last).as_secs_f32().clamp(0.0, 0.1);
         ui.last = now;
+
+        // ---- window intro / outro --------------------------------------
+        let target = if ui.closing { 0.0 } else { 1.0 };
+        if (ui.open_t - target).abs() > 0.0005 {
+            let tau = if target > ui.open_t { 0.135 } else { 0.10 };
+            let k = 1.0 - (-ui.dt / tau).exp();
+            ui.open_t += (target - ui.open_t) * k;
+            if (target - ui.open_t).abs() < 0.003 {
+                ui.open_t = target;
+            }
+            ui.dirty = true;
+        } else {
+            ui.open_t = target;
+        }
+        if ui.closing && ui.open_t <= 0.004 {
+            // The fade finished: hide the HWND and release the island.
+            ui.open = false;
+            ui.closing = false;
+            if !ui.hwnd.0.is_null() {
+                let _ = ShowWindow(ui.hwnd, SW_HIDE);
+            }
+            ui.picker = None;
+            ui.search.clear();
+            ui.search_sel = Sel::default();
+            ui.search_active = false;
+            ui.dragging = false;
+            ui.dragging_text = None;
+            ui.press = None;
+            ui.preview_open = false;
+            app.dialog_open = false;
+            app.unfocus_ai();
+            app.dirty = true;
+            ui.dirty = false;
+            return;
+        }
+
+        // ---- palette: theme and accent cross-fade -----------------------
+        let theme_target = ui.theme_target(app);
+        if (ui.theme_t - theme_target).abs() > 0.0005 {
+            let k = 1.0 - (-ui.dt / 0.22).exp();
+            ui.theme_t += (theme_target - ui.theme_t) * k;
+            if (theme_target - ui.theme_t).abs() < 0.003 {
+                ui.theme_t = theme_target;
+            }
+            ui.dirty = true;
+        } else {
+            ui.theme_t = theme_target;
+        }
+        let accent_target = Color::rgb(app.settings.accent_color);
+        let ad = (ui.accent_cur.r - accent_target.r)
+            .abs()
+            .max((ui.accent_cur.g - accent_target.g).abs())
+            .max((ui.accent_cur.b - accent_target.b).abs());
+        if ad > 0.002 {
+            let k = 1.0 - (-ui.dt / 0.18).exp();
+            ui.accent_cur = mix(ui.accent_cur, accent_target, k);
+            if (ui.accent_cur.r - accent_target.r)
+                .abs()
+                .max((ui.accent_cur.g - accent_target.g).abs())
+                .max((ui.accent_cur.b - accent_target.b).abs())
+                < 0.002
+            {
+                ui.accent_cur = accent_target;
+            }
+            ui.dirty = true;
+        } else {
+            ui.accent_cur = accent_target;
+        }
+
+        // ---- page cross-fade -------------------------------------------
+        if ui.page_t < 1.0 {
+            ui.page_t = (ui.page_t + ui.dt / 0.17).min(1.0);
+            ui.dirty = true;
+        }
+
+        // ---- desktop capture behind the window --------------------------
+        if ui.backdrop_dirty && !ui.closing {
+            ui.refresh_backdrop();
+            ui.dirty = true;
+        }
 
         let diff = ui.scroll_target - ui.scroll;
         if diff.abs() > 0.4 {
@@ -948,6 +1267,9 @@ impl SettingsUi {
         }
         if !was_dragging {
             self.dirty = true;
+        } else {
+            // The window moved over a different wallpaper.
+            self.backdrop_dirty = true;
         }
     }
 
@@ -1228,6 +1550,11 @@ impl SettingsUi {
                 let ms = ((f * 2000.0) / 50.0).round() as u32 * 50;
                 app.settings.close_delay_ms = ms.min(2000);
             }
+            Slider::WindowOpacity => {
+                let pct = (55.0 + f * 45.0).round() as u32;
+                app.settings.window_opacity = pct.clamp(55, 100);
+                self.dirty = true;
+            }
         }
         app.dirty = true;
         self.dirty = true;
@@ -1238,7 +1565,7 @@ impl SettingsUi {
             Slider::Scale => app.apply_ui_scale_pct(app.settings.ui_scale),
             Slider::Width => app.apply_width_pct(app.settings.width),
             Slider::Opacity => app.apply_opacity_pct(app.settings.opacity),
-            Slider::Eq | Slider::OpenDelay | Slider::CloseDelay => app.save(),
+            Slider::Eq | Slider::OpenDelay | Slider::CloseDelay | Slider::WindowOpacity => app.save(),
         }
         self.dirty = true;
     }
@@ -1451,6 +1778,11 @@ impl SettingsUi {
             Toggle::Dock => app.settings.dock_enabled = !app.settings.dock_enabled,
             Toggle::Agent => app.settings.ai_agent = !app.settings.ai_agent,
             Toggle::Confirm => app.settings.ai_confirm = !app.settings.ai_confirm,
+            Toggle::IslandBlur => app.settings.island_blur = !app.settings.island_blur,
+            Toggle::WindowBlur => {
+                app.settings.window_blur = !app.settings.window_blur;
+                self.backdrop_dirty = true;
+            }
         }
         self.anim_until = Some(Instant::now() + Duration::from_millis(260));
         app.save();
@@ -1469,10 +1801,14 @@ impl SettingsUi {
                 app.settings.eq_gain = defaults.eq_gain;
                 app.settings.new_year_snow = true;
                 app.settings.new_year_garland = true;
+                app.settings.island_blur = defaults.island_blur;
+                app.settings.window_blur = defaults.window_blur;
+                app.settings.window_opacity = defaults.window_opacity;
                 app.apply_opacity_pct(defaults.opacity);
                 app.apply_width_pct(defaults.width);
                 app.apply_ui_scale_pct(defaults.ui_scale);
                 self.preview_open = false;
+                self.backdrop_dirty = true;
             }
             Section::Widgets => {
                 app.settings.clock_in_island = defaults.clock_in_island;
@@ -1657,8 +1993,15 @@ impl SettingsUi {
     fn draw(&mut self, r: &mut Renderer, app: &mut App) {
         self.hits.clear();
         self.text_hits.clear();
-        let p = palette(app);
-        self.frame(r, &p);
+        let p = palette_animated(self.accent_cur, self.theme_t);
+        r.ensure_avatar(LOGO_KEY, Some(LOGO));
+        r.ensure_avatar(LOGO_MARK_KEY, Some(LOGO_MARK));
+        let veil = if app.settings.window_blur {
+            app.settings.window_opacity as f32 / 100.0
+        } else {
+            1.0
+        };
+        self.frame(r, &p, self.backdrop_ok, veil);
         self.title_bar(r, &p, app);
         self.sidebar(r, &p, app);
 
@@ -1668,6 +2011,10 @@ impl SettingsUi {
                 self.quit_armed = None;
             }
         }
+
+        // The page body fades in after a nav click; the frame and the sidebar
+        // stay put so the window never flashes.
+        let pc = p.faded(0.12 + 0.88 * ease_out(self.page_t));
 
         // ---- content header -------------------------------------------------
         r.text(
@@ -1679,7 +2026,7 @@ impl SettingsUi {
             21.0,
             700,
             Align::Left,
-            p.text,
+            pc.text,
         );
         r.text(
             self.section.subtitle(),
@@ -1690,10 +2037,10 @@ impl SettingsUi {
             10.2,
             450,
             Align::Left,
-            p.muted,
+            pc.muted,
         );
         if matches!(self.section, Section::Appearance | Section::Widgets) {
-            self.reset_button(r, &p);
+            self.reset_button(r, &pc);
         }
 
         // ---- scrollable body ------------------------------------------------
@@ -1706,9 +2053,9 @@ impl SettingsUi {
             1.0,
         );
         let bottom = if !self.search.trim().is_empty() {
-            self.search_view(r, &p, app)
+            self.search_view(r, &pc, app)
         } else {
-            self.section_body(r, &p, app)
+            self.section_body(r, &pc, app)
         };
         r.pop_round_clip();
 
@@ -1727,7 +2074,7 @@ impl SettingsUi {
         }
     }
 
-    fn frame(&self, r: &mut Renderer, p: &Pal) {
+    fn frame(&self, r: &mut Renderer, p: &Pal, blur: bool, veil: f32) {
         // Soft layered shadow. A layered window has no DWM shadow, so the
         // card casts its own: a few offset rounded rects at low alpha.
         for i in (0..7).rev() {
@@ -1743,12 +2090,28 @@ impl SettingsUi {
             );
         }
         r.push_round_clip(MARGIN, MARGIN, CARD_W, CARD_H, 20.0, 1.0);
+        // Frosted desktop first, then the deep dark veil on top. The veil
+        // alpha is the "Прозрачность окна" setting, so the wallpaper stays
+        // visible through a blurred, tinted glass instead of a flat panel.
+        // The capture covers the whole window rect, so drawing it at the whole
+        // rect keeps the wallpaper aligned with the desktop behind the glass.
+        let frosted = blur && r.draw_backdrop(0.0, 0.0, W, H, 1.0);
+        let top = if frosted { p.bg0.with_a(veil) } else { p.bg0 };
+        let bottom = if frosted { p.bg1.with_a(veil) } else { p.bg1 };
         r.fill_vgradient(
             MARGIN,
             MARGIN,
             CARD_W,
             CARD_H,
-            &[(0.0, p.bg0), (1.0, p.bg1)],
+            &[(0.0, top), (1.0, bottom)],
+        );
+        // A glass highlight under the top edge gives the panel depth.
+        r.fill_vgradient(
+            MARGIN + 1.0,
+            MARGIN + 1.0,
+            CARD_W - 2.0,
+            140.0,
+            &[(0.0, p.ov(0.035)), (1.0, p.ov(0.0))],
         );
         r.fill_rect(MARGIN, MARGIN + HEADER_H, SIDEBAR_W, CARD_H - HEADER_H, p.side);
         r.pop_round_clip();
@@ -1779,25 +2142,47 @@ impl SettingsUi {
     }
 
     fn title_bar(&mut self, r: &mut Renderer, p: &Pal, app: &App) {
-        // Capsule mark: a tiny island with three equalizer bars.
-        let mx = MARGIN + 26.0;
-        let my = MARGIN + 32.0;
-        r.fill_rrect(mx, my - 9.0, 34.0, 19.0, 9.5, p.accent);
-        for (i, h) in [6.0f32, 10.0, 7.0].iter().enumerate() {
-            let x = mx + 9.0 + i as f32 * 6.0;
-            r.fill_rrect(
-                x,
-                my + 4.0 - *h / 2.0,
-                2.4,
-                *h,
-                1.2,
-                Color::rgba(0x000000, 0.62),
-            );
-        }
+        // Brand tile: the real logo on dark glass, so it stays readable on
+        // both light and dark themes.
+        let mx = MARGIN + 20.0;
+        let my = MARGIN + 15.0;
+        let tile = 38.0;
+        r.push_round_clip(mx, my, tile, tile, 11.0, 1.0);
+        r.fill_vgradient(
+            mx,
+            my,
+            tile,
+            tile,
+            &[
+                (0.0, Color::rgb(0x2C2C36)),
+                (1.0, Color::rgb(0x101014)),
+            ],
+        );
+        r.fill_vgradient(
+            mx,
+            my,
+            tile,
+            tile * 0.55,
+            &[(0.0, Color::rgba(0xFFFFFF, 0.10)), (1.0, Color::rgba(0xFFFFFF, 0.0))],
+        );
+        r.pop_round_clip();
+        r.stroke_rrect(
+            mx + 0.5,
+            my + 0.5,
+            tile - 1.0,
+            tile - 1.0,
+            10.5,
+            1.0,
+            p.ov(0.12),
+            false,
+        );
+        draw_logo_mark(r, mx + 3.0, my + 3.0, tile - 6.0, tile - 6.0);
+
+        let tx = mx + tile + 12.0;
         r.text(
             "MellowBar",
-            mx + 46.0,
-            my - 9.0,
+            tx,
+            my + 8.0,
             220.0,
             22.0,
             15.5,
@@ -1807,11 +2192,11 @@ impl SettingsUi {
         );
         let vw = r.text_width("Настройки", 9.0, 600);
         let word_w = r.text_width("MellowBar", 15.5, 700);
-        let pill_x = mx + 46.0 + word_w + 12.0;
+        let pill_x = tx + word_w + 12.0;
         let pill_w = vw + 22.0;
         r.fill_rrect(
             pill_x,
-            my - 7.0,
+            my + 10.0,
             pill_w,
             17.0,
             8.5,
@@ -1820,7 +2205,7 @@ impl SettingsUi {
         r.text(
             "Настройки",
             pill_x,
-            my - 8.0,
+            my + 9.0,
             pill_w,
             18.0,
             9.0,
@@ -1973,6 +2358,9 @@ impl SettingsUi {
         let labels = ["ОСТРОВ", "ПРИЛОЖЕНИЕ", "СИСТЕМА"];
         let row_h = 35.0;
         let row_gap = 2.0;
+        let nav_x = MARGIN + 14.0;
+        let nav_w = SIDEBAR_W - 28.0;
+        let mut rows: Vec<(Section, f32)> = Vec::new();
         let mut y = sy + sh + 22.0;
         for group in 0..3 {
             r.text(
@@ -1988,42 +2376,86 @@ impl SettingsUi {
             );
             y += 20.0;
             for section in Section::NAV.iter().filter(|s| s.group() == group) {
-                let hit = Hit::Nav(*section);
-                let active = self.section == *section && self.search.trim().is_empty();
-                let hover = self.hover == Some(hit) && !active;
-                let x = MARGIN + 14.0;
-                let w = SIDEBAR_W - 28.0;
-                if active {
-                    r.fill_rrect(x, y, w, row_h, 9.0, p.accent.with_a(0.14));
-                    r.fill_rrect(
-                        x + 3.0,
-                        y + 9.0,
-                        3.0,
-                        row_h - 18.0,
-                        1.5,
-                        p.accent,
-                    );
-                } else if hover {
-                    r.fill_rrect(x, y, w, row_h, 9.0, p.ov(0.05));
-                }
-                let icon_col = if active { p.accent_text } else { p.muted };
-                self.nav_icon(r, *section, x + 22.0, y + row_h / 2.0, icon_col);
-                r.text(
-                    section.title(),
-                    x + 42.0,
-                    y + row_h / 2.0 - 6.5,
-                    w - 62.0,
-                    20.0,
-                    11.6,
-                    550,
-                    Align::Left,
-                    if active { p.text } else { p.muted },
-                );
-                self.hit(hit, Rect::new(x, y, w, row_h));
+                rows.push((*section, y));
                 y += row_h + row_gap;
             }
             y += 14.0;
         }
+
+        // The selection pill glides between rows instead of jumping, and
+        // fades out while the search field owns the page.
+        let active = self
+            .search
+            .trim()
+            .is_empty()
+            .then(|| rows.iter().position(|(s, _)| *s == self.section))
+            .flatten();
+        let target_y = active.map(|i| rows[i].1).unwrap_or(-1.0);
+        if target_y >= 0.0 {
+            if self.nav_y < 0.0 {
+                self.nav_y = target_y;
+            } else if (self.nav_y - target_y).abs() > 0.2 {
+                let k = 1.0 - (-self.dt / 0.13).exp();
+                self.nav_y += (target_y - self.nav_y) * k;
+                if (target_y - self.nav_y).abs() < 0.25 {
+                    self.nav_y = target_y;
+                }
+                self.dirty = true;
+            } else {
+                self.nav_y = target_y;
+            }
+        }
+        let nav_target = if target_y >= 0.0 { 1.0 } else { 0.0 };
+        if (self.nav_a - nav_target).abs() > 0.004 {
+            let k = 1.0 - (-self.dt / 0.12).exp();
+            self.nav_a += (nav_target - self.nav_a) * k;
+            if (nav_target - self.nav_a).abs() < 0.004 {
+                self.nav_a = nav_target;
+            }
+            self.dirty = true;
+        }
+        if self.nav_y >= 0.0 && self.nav_a > 0.01 {
+            r.fill_rrect(
+                nav_x,
+                self.nav_y,
+                nav_w,
+                row_h,
+                9.0,
+                p.accent.with_a(0.14 * self.nav_a),
+            );
+            r.fill_rrect(
+                nav_x + 3.0,
+                self.nav_y + 9.0,
+                3.0,
+                row_h - 18.0,
+                1.5,
+                p.accent.with_a(self.nav_a),
+            );
+        }
+
+        for (section, row_y) in &rows {
+            let hit = Hit::Nav(*section);
+            let is_active = self.section == *section && self.search.trim().is_empty();
+            let hover = self.hover == Some(hit) && !is_active;
+            if hover {
+                r.fill_rrect(nav_x, *row_y, nav_w, row_h, 9.0, p.ov(0.05));
+            }
+            let icon_col = if is_active { p.accent_text } else { p.muted };
+            self.nav_icon(r, *section, nav_x + 22.0, *row_y + row_h / 2.0, icon_col);
+            r.text(
+                section.title(),
+                nav_x + 42.0,
+                *row_y + row_h / 2.0 - 6.5,
+                nav_w - 62.0,
+                20.0,
+                11.6,
+                if is_active { 600 } else { 550 },
+                Align::Left,
+                if is_active { p.text } else { p.muted },
+            );
+            self.hit(hit, Rect::new(nav_x, *row_y, nav_w, row_h));
+        }
+
 
         // ---- footer ---------------------------------------------------------
         let fx = MARGIN + 18.0;
@@ -2031,21 +2463,21 @@ impl SettingsUi {
         let fy = H - MARGIN - 78.0;
         r.fill_rrect(fx, fy, fw, 60.0, 12.0, p.ov(0.035));
         r.stroke_rrect(fx + 0.5, fy + 0.5, fw - 1.0, 59.0, 11.5, 1.0, p.line, false);
-        r.fill_circle(fx + 26.0, fy + 30.0, 16.0, p.accent.with_a(0.16));
-        r.fill_rrect(fx + 15.0, fy + 25.0, 22.0, 11.0, 5.5, p.accent);
-        for i in 0..3 {
-            r.fill_rrect(
-                fx + 19.5 + i as f32 * 4.0,
-                fy + 29.0 - [2.0f32, 3.2, 2.4][i] / 2.0,
-                1.6,
-                [2.0f32, 3.2, 2.4][i],
-                0.8,
-                Color::rgba(0x000000, 0.55),
-            );
-        }
+        r.fill_rrect(fx + 12.0, fy + 14.0, 32.0, 32.0, 10.0, Color::rgb(0x17171C));
+        r.stroke_rrect(
+            fx + 12.5,
+            fy + 14.5,
+            31.0,
+            31.0,
+            9.5,
+            1.0,
+            p.ov(0.12),
+            false,
+        );
+        draw_logo_mark(r, fx + 16.0, fy + 18.0, 24.0, 24.0);
         r.text(
             "MellowBar",
-            fx + 50.0,
+            fx + 52.0,
             fy + 17.0,
             100.0,
             16.0,
@@ -2056,7 +2488,7 @@ impl SettingsUi {
         );
         r.text(
             &format!("Версия {}", update::VERSION),
-            fx + 50.0,
+            fx + 52.0,
             fy + 33.0,
             120.0,
             15.0,
@@ -2193,6 +2625,49 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
+/// Cubic ease-out for the window intro and the page cross-fade.
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+}
+
+/// Draw the cropped logo mark inside a tile without stretching it: the asset
+/// is 1.44:1, so a square box letterboxes it instead of turning the "m" fat.
+fn draw_logo_mark(r: &mut Renderer, x: f32, y: f32, w: f32, h: f32) {
+    const ASPECT: f32 = 720.0 / 500.0;
+    let (dw, dh) = if w / h > ASPECT {
+        (h * ASPECT, h)
+    } else {
+        (w, w / ASPECT)
+    };
+    r.draw_image(
+        LOGO_MARK_KEY,
+        x + (w - dw) * 0.5,
+        y + (h - dh) * 0.5,
+        dw,
+        dh,
+        1.0,
+    );
+}
+
+/// Draw the full logo (mark, orbit and sparkles) for the large About tile.
+fn draw_logo(r: &mut Renderer, x: f32, y: f32, w: f32, h: f32) {
+    const ASPECT: f32 = 1280.0 / 1229.0;
+    let (dw, dh) = if w / h > ASPECT {
+        (h * ASPECT, h)
+    } else {
+        (w, w / ASPECT)
+    };
+    r.draw_image(
+        LOGO_KEY,
+        x + (w - dw) * 0.5,
+        y + (h - dh) * 0.5,
+        dw,
+        dh,
+        1.0,
+    );
+}
+
 fn on_accent(accent: Color) -> Color {
     if luminance(accent.to_hex()) > 0.62 {
         Color::rgba(0x000000, 0.78)
@@ -2296,14 +2771,26 @@ impl SettingsUi {
         let sx = x + w - 20.0 - sw;
         let sy = y + (58.0 - sh) / 2.0;
         let t = self.toggle_anim(hit, on);
-        let track = if on {
-            mix(p.accent.with_a(0.35), p.accent, t)
-        } else {
-            mix(p.ov(0.10), p.ov(0.16), t)
-        };
+        let track = mix(p.ov(0.12), p.accent, t);
         r.fill_rrect(sx, sy, sw, sh, sh / 2.0, track);
+        r.stroke_rrect(
+            sx + 0.5,
+            sy + 0.5,
+            sw - 1.0,
+            sh - 1.0,
+            sh / 2.0 - 0.5,
+            1.0,
+            if on { p.accent.with_a(0.35) } else { p.line },
+            false,
+        );
         let knob = 18.0;
         let kx = sx + 3.0 + t * (sw - knob - 6.0);
+        r.fill_circle(
+            kx + knob / 2.0,
+            sy + sh / 2.0 + 1.0,
+            knob / 2.0,
+            Color::rgba(0x000000, 0.24),
+        );
         r.fill_circle(kx + knob / 2.0, sy + sh / 2.0, knob / 2.0, Color::WHITE);
         self.hit_visible(hit, Rect::new(x + 8.0, y + 3.0, w - 16.0, 52.0));
         y + 58.0
@@ -2339,12 +2826,14 @@ impl SettingsUi {
         let tw = w - 40.0;
         let ty = y + 43.0;
         r.fill_rrect(tx, ty - 2.0, tw, 4.0, 2.0, p.ov(0.10));
-        let f = frac.clamp(0.0, 1.0);
+        let f = self.slider_anim(slider, frac).clamp(0.0, 1.0);
         r.fill_rrect(tx, ty - 2.0, (tw * f).max(4.0), 4.0, 2.0, p.accent);
         let kx = tx + tw * f;
         if hover {
-            r.fill_circle(kx, ty, 8.0, p.accent.with_a(0.18));
+            r.fill_circle(kx, ty, 9.0, p.accent.with_a(0.18));
         }
+        // A soft shadow under the knob keeps it above the glass.
+        r.fill_circle(kx, ty + 1.0, 7.0, Color::rgba(0x000000, 0.22));
         r.fill_circle(kx, ty, 6.5, Color::WHITE);
         r.fill_circle(kx, ty, 4.6, p.accent);
         self.hit_visible(hit, Rect::new(tx - 6.0, ty - 12.0, tw + 12.0, 24.0));
@@ -2369,25 +2858,26 @@ impl SettingsUi {
         r.fill_rrect(bx, by, control_w, bh, 9.0, p.ov(0.055));
         let n = items.len().max(1);
         let seg = (control_w - 6.0) / n as f32;
+        // The selected pill slides between segments and the label colours
+        // cross-fade with it, so switching never snaps.
+        let key = items[0].2;
+        let target = items
+            .iter()
+            .position(|(_, active, _)| *active)
+            .map(|i| i as f32)
+            .unwrap_or(0.0);
+        let idx = self.seg_anim(key, target).clamp(0.0, (n - 1) as f32);
+        let pill_x = bx + 3.0 + idx * seg;
+        r.fill_rrect(pill_x, by + 3.0, seg - 2.0, bh - 6.0, 7.0, p.accent);
         for (i, (text, active, hit)) in items.iter().enumerate() {
             let sx = bx + 3.0 + i as f32 * seg;
             let sw = seg - 2.0;
-            if *active {
-                r.fill_rrect(sx, by + 3.0, sw, bh - 6.0, 7.0, p.accent);
-            } else if self.hover == Some(*hit) {
+            if self.hover == Some(*hit) && !*active {
                 r.fill_rrect(sx, by + 3.0, sw, bh - 6.0, 7.0, p.ov(0.06));
             }
-            r.text(
-                text,
-                sx,
-                by + 7.5,
-                sw,
-                18.0,
-                9.8,
-                600,
-                Align::Center,
-                if *active { on_accent(p.accent) } else { p.muted },
-            );
+            let sel = (1.0 - (i as f32 - idx).abs()).clamp(0.0, 1.0);
+            let col = mix(p.muted, on_accent(p.accent), sel);
+            r.text(text, sx, by + 7.5, sw, 18.0, 9.8, 600, Align::Center, col);
             self.hit_visible(*hit, Rect::new(sx, by + 2.0, sw, bh - 4.0));
         }
         y + 54.0
@@ -2896,17 +3386,21 @@ impl SettingsUi {
         y + 30.0 + bh + 12.0
     }
 
-    // ---- preview ------------------------------------------------------------
+}
 
-    fn preview_panel(&mut self, r: &mut Renderer, p: &Pal, app: &App, x: f32, y: f32, w: f32) -> f32 {
-        let h = 242.0;
+impl SettingsUi {
+    /// A live render of the real island on a small desktop stage. The island is
+    /// drawn by `ui::draw` itself, so the preview uses the same skin, colours,
+    /// translucency and controls as the thing on screen instead of a mock-up.
+    fn preview_panel(&mut self, r: &mut Renderer, p: &Pal, app: &mut App, x: f32, y: f32, w: f32) -> f32 {
+        let h = 316.0;
         self.panel(r, p, x, y, w, h);
         r.text("Превью", x + 20.0, y + 15.0, 220.0, 22.0, 12.2, 650, Align::Left, p.text);
         r.text(
-            "Так остров выглядит с текущими настройками",
+            "Живой остров с текущими настройками",
             x + 20.0,
             y + 36.0,
-            320.0,
+            360.0,
             17.0,
             9.4,
             450,
@@ -2944,341 +3438,111 @@ impl SettingsUi {
             self.hit_visible(hit, Rect::new(sx, cy + 2.0, sw, ch - 4.0));
         }
 
+        // ---- desktop stage --------------------------------------------------
         let sx = x + 16.0;
         let sy = y + 58.0;
         let sw = w - 32.0;
-        let sh = 168.0;
-        r.fill_rrect(
+        let sh = 236.0;
+        r.push_round_clip(sx, sy, sw, sh, 13.0, 1.0);
+        r.fill_vgradient(
             sx,
             sy,
             sw,
             sh,
-            13.0,
-            if p.light {
-                Color::rgba(0x000000, 0.035)
-            } else {
-                Color::rgba(0x000000, 0.22)
-            },
+            &[
+                (0.0, Color::rgb(0x1A2440)),
+                (0.55, Color::rgb(0x101528)),
+                (1.0, Color::rgb(0x080A11)),
+            ],
         );
+        // Soft wallpaper lights, so the frosted island has something to blur.
+        r.fill_ellipse(
+            sx + sw * 0.20,
+            sy + sh * 0.30,
+            sw * 0.26,
+            sh * 0.46,
+            p.accent.with_a(0.18),
+        );
+        r.fill_ellipse(
+            sx + sw * 0.82,
+            sy + sh * 0.72,
+            sw * 0.24,
+            sh * 0.34,
+            Color::rgba(0x7A6CFF, 0.12),
+        );
+        r.fill_ellipse(
+            sx + sw * 0.55,
+            sy + sh * 0.92,
+            sw * 0.35,
+            sh * 0.30,
+            Color::rgba(0x2CC7FF, 0.07),
+        );
+        // A dim faux window makes the island read as a desktop overlay.
+        let wx = sx + sw * 0.055;
+        let wy = sy + sh * 0.56;
+        let ww = sw * 0.36;
+        let wh = sh * 0.40;
+        r.fill_rrect(wx, wy, ww, wh, 8.0, Color::rgba(0xFFFFFF, 0.055));
+        r.fill_rrect(wx, wy, ww, 18.0, 8.0, Color::rgba(0xFFFFFF, 0.04));
+        for i in 0..3 {
+            r.fill_circle(
+                wx + 10.0 + i as f32 * 7.0,
+                wy + 9.0,
+                2.2,
+                Color::rgba(0xFFFFFF, 0.18),
+            );
+        }
+        r.fill_rrect(wx + 12.0, wy + 28.0, ww * 0.50, 4.0, 2.0, Color::rgba(0xFFFFFF, 0.16));
+        r.fill_rrect(wx + 12.0, wy + 40.0, ww * 0.72, 4.0, 2.0, Color::rgba(0xFFFFFF, 0.09));
+        r.fill_rrect(wx + 12.0, wy + 52.0, ww * 0.40, 4.0, 2.0, Color::rgba(0xFFFFFF, 0.07));
+
+        // ---- the real island ------------------------------------------------
+        let saved_t = app.t;
+        let saved_c = app.c;
+        let saved_tab = app.tab;
+        let saved_panel_h = app.panel_h;
+        let saved_welcome = app.welcome_active;
+        let saved_toast = app.toast_a;
+        let saved_hits = std::mem::take(&mut app.hits);
+        let saved_mix = std::mem::take(&mut app.mixer_sliders);
+        let e = ease_out(self.preview_t);
+        app.tab = Tab::Music;
+        app.panel_h = app::MUSIC_PANEL_H;
+        app.welcome_active = false;
+        app.toast_a = 0.0;
+        app.t = e;
+        app.c = e;
+
+        // Fit the island itself, not the whole layered window: the pill state
+        // is only ~126 px wide, and scaling by the window width left it as a
+        // speck in the middle of the stage.
+        let (ix, iy, iw, ih, _) = app.panel_geom();
+        let k = ((sw - 44.0) / iw.max(1.0))
+            .min((sh - 30.0) / ih.max(1.0))
+            .min(1.45)
+            .max(0.1);
+        let ox = sx + (sw - iw * k) / 2.0 - ix * k;
+        let oy = sy + (sh - ih * k) / 2.0 + 2.0 - iy * k;
+
+        r.set_backdrop_enabled(false);
+        r.push_transform(ox, oy, k);
+        ui::draw(r, app);
+        r.pop_transform();
+        r.set_backdrop_enabled(true);
+        app.t = saved_t;
+        app.c = saved_c;
+        app.tab = saved_tab;
+        app.panel_h = saved_panel_h;
+        app.welcome_active = saved_welcome;
+        app.toast_a = saved_toast;
+        app.hits = saved_hits;
+        app.mixer_sliders = saved_mix;
+
+        r.pop_round_clip();
         r.stroke_rrect(sx + 0.5, sy + 0.5, sw - 1.0, sh - 1.0, 12.5, 1.0, p.line, false);
-        // Faint dot grid so the stage reads as a desktop.
-        let mut gy = sy + 18.0;
-        while gy < sy + sh - 8.0 {
-            let mut gx = sx + 18.0;
-            while gx < sx + sw - 8.0 {
-                r.fill_circle(gx, gy, 1.1, p.ov(0.055));
-                gx += 26.0;
-            }
-            gy += 26.0;
-        }
-
-        let body = match app.settings.island_color {
-            Some(hex) => Color::rgb(hex),
-            None => {
-                if p.light {
-                    Color::rgb(0xFFFFFF)
-                } else {
-                    Color::rgb(0x161618)
-                }
-            }
-        };
-        let body_light = luminance(body.to_hex()) > 0.55;
-        let fg = if body_light {
-            Color::rgba(0x000000, 0.82)
-        } else {
-            Color::rgba(0xFFFFFF, 0.92)
-        };
-        let sub = if body_light {
-            Color::rgba(0x000000, 0.48)
-        } else {
-            Color::rgba(0xFFFFFF, 0.52)
-        };
-        let accent = p.accent;
-
-        let t = self.preview_t.clamp(0.0, 1.0);
-        let base_w = 236.0;
-        let open_w = base_w + (452.0 - base_w) * t;
-        let island_h = 38.0;
-        let iy = sy + 22.0;
-
-        if t > 0.01 {
-            let ph = 10.0 + 142.0 * t;
-            let px = sx + (sw - open_w) / 2.0;
-            let py = iy + island_h;
-            let shell = body.with_a(0.55 + 0.45 * t);
-            r.fill_rrect(px, py, open_w, ph, 22.0, shell);
-            r.stroke_rrect(
-                px + 0.5,
-                py + 0.5,
-                open_w - 1.0,
-                ph - 1.0,
-                21.5,
-                1.0,
-                Color::rgba(0xFFFFFF, if body_light { 0.12 } else { 0.10 }),
-                false,
-            );
-            if t > 0.45 {
-                let a = ((t - 0.45) / 0.55).clamp(0.0, 1.0);
-                let inner = px + 18.0;
-                let inner_w = open_w - 36.0;
-                // Little page switcher.
-                for i in 0..5 {
-                    let pip_w = 54.0;
-                    let pxp = inner + i as f32 * (pip_w + 6.0);
-                    let active = i == 0;
-                    r.fill_rrect(
-                        pxp,
-                        py + 12.0,
-                        pip_w,
-                        20.0,
-                        10.0,
-                        if active {
-                            accent.with_a(0.20 * a)
-                        } else {
-                            Color::rgba(0xFFFFFF, 0.05 * a)
-                        },
-                    );
-                    r.fill_circle(
-                        pxp + 12.0,
-                        py + 22.0,
-                        2.0,
-                        if active {
-                            accent.with_a(a)
-                        } else if body_light {
-                            Color::rgba(0x000000, 0.25 * a)
-                        } else {
-                            Color::rgba(0xFFFFFF, 0.22 * a)
-                        },
-                    );
-                    r.fill_rrect(
-                        pxp + 19.0,
-                        py + 20.5,
-                        pip_w - 28.0,
-                        3.0,
-                        1.5,
-                        if active {
-                            accent.with_a(0.6 * a)
-                        } else if body_light {
-                            Color::rgba(0x000000, 0.15 * a)
-                        } else {
-                            Color::rgba(0xFFFFFF, 0.14 * a)
-                        },
-                    );
-                }
-                // Now-playing card.
-                let card_y = py + 42.0;
-                let card_h = 56.0;
-                r.fill_rrect(
-                    inner,
-                    card_y,
-                    inner_w,
-                    card_h,
-                    12.0,
-                    if body_light {
-                        Color::rgba(0x000000, 0.04 * a)
-                    } else {
-                        Color::rgba(0xFFFFFF, 0.045 * a)
-                    },
-                );
-                let cover = 42.0;
-                r.push_round_clip(inner + 7.0, card_y + 7.0, cover, cover, 9.0, a);
-                r.fill_lgradient(
-                    inner + 7.0,
-                    card_y + 7.0,
-                    cover,
-                    cover,
-                    inner + 7.0,
-                    card_y + 7.0,
-                    inner + 7.0 + cover,
-                    card_y + 7.0 + cover,
-                    &[
-                        (0.0, accent.with_a(a)),
-                        (1.0, accent.mul_a(0.4)),
-                    ],
-                );
-                r.fill_circle(
-                    inner + 7.0 + cover / 2.0,
-                    card_y + 7.0 + cover / 2.0,
-                    5.0,
-                    Color::rgba(0x000000, 0.25 * a),
-                );
-                r.pop_round_clip();
-                r.text(
-                    "Mellow Bar",
-                    inner + 60.0,
-                    card_y + 11.0,
-                    inner_w - 150.0,
-                    16.0,
-                    9.6,
-                    600,
-                    Align::Left,
-                    fg.with_a(a),
-                );
-                r.text(
-                    "Nils Frahm — Says",
-                    inner + 60.0,
-                    card_y + 28.0,
-                    inner_w - 150.0,
-                    15.0,
-                    8.2,
-                    450,
-                    Align::Left,
-                    sub.with_a(a),
-                );
-                // Progress + controls.
-                r.fill_rrect(
-                    inner + 60.0,
-                    card_y + 45.0,
-                    inner_w - 150.0,
-                    3.0,
-                    1.5,
-                    if body_light {
-                        Color::rgba(0x000000, 0.10 * a)
-                    } else {
-                        Color::rgba(0xFFFFFF, 0.10 * a)
-                    },
-                );
-                r.fill_rrect(
-                    inner + 60.0,
-                    card_y + 45.0,
-                    (inner_w - 150.0) * 0.38,
-                    3.0,
-                    1.5,
-                    accent.with_a(a),
-                );
-                let play_x = inner + inner_w - 46.0;
-                r.fill_circle(play_x, card_y + card_h / 2.0, 15.0, accent.with_a(a));
-                let g = r.path(|b| {
-                    b.m(play_x - 3.0, card_y + card_h / 2.0 - 6.0);
-                    b.l(play_x + 6.0, card_y + card_h / 2.0);
-                    b.l(play_x - 3.0, card_y + card_h / 2.0 + 6.0);
-                    b.close();
-                });
-                if let Ok(g) = g {
-                    r.fill_path(&g, on_accent(accent).with_a(a));
-                }
-                r.fill_circle(
-                    inner + inner_w - 84.0,
-                    card_y + card_h / 2.0,
-                    10.0,
-                    if body_light {
-                        Color::rgba(0x000000, 0.06 * a)
-                    } else {
-                        Color::rgba(0xFFFFFF, 0.07 * a)
-                    },
-                );
-                // Equalizer strips at the bottom edge of the card.
-                for i in 0..18 {
-                    let bh = 3.0 + ((i * 7) % 9) as f32;
-                    r.fill_rrect(
-                        inner + i as f32 * 9.0,
-                        py + ph - 16.0 - bh,
-                        3.0,
-                        bh,
-                        1.5,
-                        accent.with_a(0.22 * a),
-                    );
-                }
-            }
-        }
-
-        // The island itself stays on top so the panel never hides its edge.
-        let left = sx + (sw - base_w) / 2.0;
-        let corners = match app.settings.shape {
-            IslandShape::Capsule => (island_h / 2.0, island_h / 2.0, island_h / 2.0, island_h / 2.0),
-            IslandShape::Notch => (0.0, 0.0, island_h / 2.0, island_h / 2.0),
-        };
-        r.fill_rrect_corners(
-            left,
-            iy,
-            base_w,
-            island_h,
-            corners.0,
-            corners.1,
-            corners.2,
-            corners.3,
-            body,
-        );
-        r.stroke_rrect(
-            left + 0.5,
-            iy + 0.5,
-            base_w - 1.0,
-            island_h - 1.0,
-            island_h / 2.0 - 0.5,
-            1.0,
-            Color::rgba(0xFFFFFF, if body_light { 0.35 } else { 0.075 }),
-            false,
-        );
-        if app.settings.skin == IslandSkin::Liquid {
-            r.fill_ellipse(
-                left + base_w / 2.0,
-                iy + island_h / 2.0,
-                base_w / 2.0 + 4.0,
-                island_h / 2.0 + 3.0,
-                accent.with_a(0.10),
-            );
-        }
-        // Album square.
-        let cover = 26.0;
-        let cxx = left + 7.0;
-        let cyy = iy + (island_h - cover) / 2.0;
-        r.fill_rrect(cxx, cyy, cover, cover, 7.0, accent);
-        r.fill_circle(cxx + 8.0, cyy + 8.0, 3.0, Color::rgba(0xFFFFFF, 0.32));
-        r.text(
-            "Mellow Bar",
-            cxx + cover + 9.0,
-            iy + 7.0,
-            base_w - 130.0,
-            15.0,
-            9.6,
-            600,
-            Align::Left,
-            fg,
-        );
-        r.text(
-            "Nils Frahm — Says",
-            cxx + cover + 9.0,
-            iy + 22.0,
-            base_w - 130.0,
-            13.0,
-            7.8,
-            450,
-            Align::Left,
-            sub,
-        );
-        let mut bx = left + base_w - 76.0;
-        for (i, bh) in [5.0f32, 10.0, 7.0, 13.0, 8.0].iter().enumerate() {
-            let x0 = bx + i as f32 * 5.0;
-            r.fill_rrect(
-                x0,
-                iy + island_h / 2.0 - bh / 2.0,
-                2.6,
-                *bh,
-                1.3,
-                accent.with_a(0.85),
-            );
-        }
-        bx += 30.0;
-        if app.settings.clock_in_island {
-            r.text(
-                "12:40",
-                left + base_w - 84.0,
-                iy + 10.0,
-                60.0,
-                16.0,
-                8.6,
-                600,
-                Align::Right,
-                fg,
-            );
-        }
-        let _ = &mut bx;
-
         y + h + GAP
     }
-}
 
-impl SettingsUi {
     fn body_general(&mut self, r: &mut Renderer, p: &Pal, app: &mut App, x: f32, mut y: f32, w: f32) -> f32 {
         // ---- behaviour ------------------------------------------------------
         let h = 62.0 + 66.0 * 2.0 + 58.0 * 2.0 + 10.0;
@@ -3545,7 +3809,7 @@ impl SettingsUi {
             x,
             cy,
             w,
-            "Прозрачность",
+            "Прозрачность острова",
             &format!("{} %", app.settings.opacity),
             Slider::Opacity,
             (app.settings.opacity as f32 - 40.0) / 60.0,
@@ -3585,6 +3849,64 @@ impl SettingsUi {
             &format!("{} %", app.settings.eq_gain),
             Slider::Eq,
             (app.settings.eq_gain as f32 - 20.0) / 180.0,
+        );
+        y += h + GAP;
+
+        // ---- glass ----------------------------------------------------------
+        let h = 62.0 + 58.0 * 2.0 + 66.0 + 10.0;
+        self.panel(r, p, x, y, w, h);
+        let mut cy = self.panel_head(
+            r,
+            p,
+            x,
+            y,
+            w,
+            "Стекло",
+            "Размытие рабочего стола под островом и под этим окном.",
+        );
+        self.sep(r, p, x, cy, w);
+        cy = self.toggle_row(
+            r,
+            p,
+            x,
+            cy,
+            w,
+            "Размытие острова",
+            "Мягко размывать обои под полупрозрачным островом.",
+            Toggle::IslandBlur,
+            app.settings.island_blur,
+        );
+        self.sep(r, p, x, cy, w);
+        cy = self.toggle_row(
+            r,
+            p,
+            x,
+            cy,
+            w,
+            "Размытие окна",
+            "Глубокий матовый фон настроек вместо плоской панели.",
+            Toggle::WindowBlur,
+            app.settings.window_blur,
+        );
+        self.sep(r, p, x, cy, w);
+        // Density only means something while the glass is frosted; without the
+        // blur the panel is deliberately solid, so the row is dimmed.
+        let density_p = if app.settings.window_blur { *p } else { p.faded(0.45) };
+        let density = if app.settings.window_blur {
+            format!("{} %", app.settings.window_opacity)
+        } else {
+            "Выкл.".to_string()
+        };
+        let _ = self.slider_row(
+            r,
+            &density_p,
+            x,
+            cy,
+            w,
+            "Плотность окна",
+            &density,
+            Slider::WindowOpacity,
+            (app.settings.window_opacity as f32 - 55.0) / 45.0,
         );
         y += h + GAP;
 
@@ -4515,29 +4837,45 @@ impl SettingsUi {
         // ---- hero -----------------------------------------------------------
         let h = 238.0;
         self.panel(r, p, x, y, w, h);
-        // Accent glow behind the mark.
-        r.fill_ellipse(
-            x + 82.0,
-            y + 84.0,
-            54.0,
-            38.0,
-            p.accent.with_a(0.16),
+        // The brand mark on dark glass: the real logo, not a mock capsule.
+        let tx = x + 42.0;
+        let ty = y + 40.0;
+        let tile = 88.0;
+        r.fill_ellipse(tx + tile * 0.5, ty + tile * 0.5, 62.0, 48.0, p.accent.with_a(0.13));
+        r.push_round_clip(tx, ty, tile, tile, 24.0, 1.0);
+        r.fill_vgradient(
+            tx,
+            ty,
+            tile,
+            tile,
+            &[
+                (0.0, Color::rgb(0x2C2C36)),
+                (1.0, Color::rgb(0x0E0E12)),
+            ],
         );
-        r.fill_rrect(x + 42.0, y + 66.0, 78.0, 38.0, 19.0, p.accent);
-        for (i, bh) in [7.0f32, 12.0, 9.0, 15.0, 10.0].iter().enumerate() {
-            r.fill_rrect(
-                x + 62.0 + i as f32 * 9.0,
-                y + 85.0 - bh / 2.0,
-                3.2,
-                *bh,
-                1.6,
-                on_accent(p.accent).mul_a(0.75),
-            );
-        }
+        r.fill_vgradient(
+            tx,
+            ty,
+            tile,
+            tile * 0.55,
+            &[(0.0, Color::rgba(0xFFFFFF, 0.10)), (1.0, Color::rgba(0xFFFFFF, 0.0))],
+        );
+        r.pop_round_clip();
+        r.stroke_rrect(
+            tx + 0.5,
+            ty + 0.5,
+            tile - 1.0,
+            tile - 1.0,
+            23.5,
+            1.0,
+            p.ov(0.14),
+            false,
+        );
+        draw_logo(r, tx + 9.0, ty + 9.0, tile - 18.0, tile - 18.0);
         r.text(
             "MellowBar",
-            x + 142.0,
-            y + 60.0,
+            x + 158.0,
+            y + 54.0,
             340.0,
             40.0,
             27.0,
@@ -4546,12 +4884,12 @@ impl SettingsUi {
             p.text,
         );
         let vw = r.text_width("MellowBar", 27.0, 700);
-        let pill_x = x + 142.0 + vw + 14.0;
-        r.fill_rrect(pill_x, y + 70.0, 72.0, 22.0, 11.0, p.ov(0.07));
+        let pill_x = x + 158.0 + vw + 14.0;
+        r.fill_rrect(pill_x, y + 64.0, 72.0, 22.0, 11.0, p.ov(0.07));
         r.text(
             &format!("v{}", update::VERSION),
             pill_x,
-            y + 75.0,
+            y + 69.0,
             72.0,
             16.0,
             9.2,
@@ -4562,7 +4900,7 @@ impl SettingsUi {
         r.text(
             "Тихий остров для Windows: музыка, погода и повседневные мелочи.\nСобран на Rust и Direct2D, без Electron и лишних зависимостей.",
             x + 42.0,
-            y + 120.0,
+            y + 140.0,
             w - 84.0,
             46.0,
             10.2,

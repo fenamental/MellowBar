@@ -253,6 +253,10 @@ pub struct Renderer {
     avatars: HashMap<String, Option<ID2D1Bitmap>>,
     wic: IWICImagingFactory,
     masks: Vec<(ID2D1Geometry, ID2D1Layer)>,
+    /// Transform stack, used to draw the real island into the settings preview.
+    transforms: Vec<Matrix3x2>,
+    /// Lets the caller suspend the captured backdrop for an embedded render.
+    backdrop_on: bool,
     font_display: String,
     /// Vertical gradients are cached per stop list; themes rarely change.
     grads: HashMap<u64, ID2D1LinearGradientBrush>,
@@ -376,6 +380,8 @@ impl Renderer {
                 avatars: HashMap::new(),
                 wic,
                 masks: Vec::new(),
+                transforms: Vec::new(),
+                backdrop_on: true,
                 font_display,
                 grads: HashMap::new(),
                 cur_w: 0,
@@ -395,6 +401,54 @@ impl Renderer {
 
     pub fn scale(&self) -> f32 {
         self.scale
+    }
+
+    /// Compose a translation + uniform scale on top of the current transform.
+    /// Used for the settings-window intro and for embedding the real island in
+    /// its preview. Coordinates stay in the caller's logical space.
+    pub fn push_transform(&mut self, dx: f32, dy: f32, k: f32) {
+        unsafe {
+            let mut cur = Matrix3x2 {
+                M11: self.scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: self.scale,
+                M31: 0.0,
+                M32: 0.0,
+            };
+            let _ = self.rt.GetTransform(&mut cur);
+            self.transforms.push(cur);
+            let next = Matrix3x2 {
+                M11: cur.M11 * k,
+                M12: 0.0,
+                M21: 0.0,
+                M22: cur.M22 * k,
+                M31: cur.M31 + dx * cur.M11,
+                M32: cur.M32 + dy * cur.M22,
+            };
+            self.rt.SetTransform(&next);
+        }
+    }
+
+    pub fn pop_transform(&mut self) {
+        unsafe {
+            let base = self.transforms.pop().unwrap_or(Matrix3x2 {
+                M11: self.scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: self.scale,
+                M31: 0.0,
+                M32: 0.0,
+            });
+            self.rt.SetTransform(&base);
+        }
+    }
+
+    /// Temporarily stop drawing the captured desktop backdrop. The island
+    /// preview uses this so it shows its own translucency instead of the
+    /// settings window's frozen wallpaper.
+    pub fn set_backdrop_enabled(&mut self, on: bool) {
+        self.backdrop_on = on;
     }
 
     /// Copy the desktop rectangle `w × h` at (`x`, `y`) squeezed into a
@@ -522,6 +576,9 @@ impl Renderer {
     /// Draw the blurred backdrop at a logical rect, at `opacity`. Returns false
     /// when no capture is ready, so the caller can fall back to a solid fill.
     pub fn draw_backdrop(&mut self, x: f32, y: f32, w: f32, h: f32, opacity: f32) -> bool {
+        if !self.backdrop_on {
+            return false;
+        }
         if self.backdrop_dims.0 == 0 || w <= 0.0 || h <= 0.0 || opacity <= 0.0 {
             return false;
         }
@@ -756,6 +813,7 @@ impl Renderer {
                 log(&format!("BindDC failed: {:?}", e));
             }
             self.rt.BeginDraw();
+            self.transforms.clear();
             let clear = Color::rgba(0x000000, 0.0).d2d();
             let _ = self.rt.Clear(Some(&clear));
             let m = Matrix3x2 {

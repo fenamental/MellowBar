@@ -871,7 +871,8 @@ pub fn draw(r: &mut Renderer, app: &mut App) {
     // panel. It goes down first, then the panel colour is filled on top with
     // the opacity slider as alpha, so the wallpaper is frosted rather than
     // sharp. At 100 % the island stays solid and no capture is taken at all.
-    let blur_on = app.settings.skin == IslandSkin::Static && opacity < 0.999;
+    let blur_on =
+        app.settings.island_blur && app.settings.skin == IslandSkin::Static && opacity < 0.999;
     if blur_on && body.is_none() {
         r.push_sheet_clip(px, py, pw, ph, top_r, top_r, rad, rad, mix_ext, 30.0, rad, 1.0);
         r.draw_backdrop(px, py, pw + mix_ext, ph, appear);

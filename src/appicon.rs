@@ -1,53 +1,41 @@
-//! Procedural tray icon.
+//! Tray icon built from the MellowBar logo.
 //!
-//! The island itself is the brand mark, so the tray icon is a tiny black glass
-//! capsule: a near-black body that is a shade lighter along the top, a silver
-//! hairline around the silhouette, a soft highlight underneath the top edge and
-//! a white sparkle on the right. The rim is what keeps the icon readable on the
-//! dark notification area, where a plain black pill would blend into the bar.
-//! Everything is drawn at four times the target size and box-filtered down,
-//! which keeps the rounded ends and the sparkle crisp at 16 px.
+//! The notification area is tiny and sits on both dark and light taskbars, so
+//! the silver mark is placed on a near-black rounded tile: the tile gives it a
+//! readable silhouette everywhere, and the glossy "m" keeps the brand. The
+//! picture is decoded from the bundled PNG with WIC, composited at four times
+//! the target size and box-filtered down, which keeps the ring and the sparkle
+//! smooth instead of jagged at 16 px.
+
+use std::ptr::null_mut;
 
 use windows::Win32::Foundation::BOOL;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, GetSystemMetrics, HICON, LR_DEFAULTCOLOR, SM_CXSMICON,
 };
 
-/// Icon geometry lives in a 32 × 32 design space, independent of the pixel size.
-const CAP_X: f32 = 2.2;
-const CAP_Y: f32 = 8.9;
-const CAP_W: f32 = 27.6;
-const CAP_H: f32 = 14.2;
-const CAP_R: f32 = 7.1;
-const STAR_X: f32 = 22.6;
-const STAR_Y: f32 = 16.0;
-const STAR_R: f32 = 3.3;
+/// Cropped "m" plus orbit, used for the tiny tray mark.
+const MARK: &[u8] = include_bytes!("../assets/logo_mark.png");
 
-/// Premultiplied RGBA sample, used while drawing.
+/// Premultiplied BGRA sample, used while compositing.
 #[derive(Clone, Copy, Default)]
 struct Sample {
-    r: f32,
-    g: f32,
     b: f32,
+    g: f32,
+    r: f32,
     a: f32,
 }
 
 impl Sample {
-    const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
-        Self {
-            r: r * a,
-            g: g * a,
-            b: b * a,
-            a,
-        }
-    }
-
     /// Source-over with `self` on top of `under`.
     fn over(self, under: Self) -> Self {
         Self {
-            r: self.r + under.r * (1.0 - self.a),
-            g: self.g + under.g * (1.0 - self.a),
             b: self.b + under.b * (1.0 - self.a),
+            g: self.g + under.g * (1.0 - self.a),
+            r: self.r + under.r * (1.0 - self.a),
             a: self.a + under.a * (1.0 - self.a),
         }
     }
@@ -70,114 +58,168 @@ fn sd_rrect(x: f32, y: f32, x0: f32, y0: f32, w: f32, h: f32, r: f32) -> f32 {
     (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
 }
 
-/// Near-black body: almost pure black at the bottom, a hair lighter on top so
-/// the pill reads as a glass slab instead of a hole punched in the taskbar.
-fn graphite(uy: f32) -> Sample {
-    let y = uy.clamp(0.0, 1.0);
-    let t = y * y * (3.0 - 2.0 * y);
-    const TOP: (f32, f32, f32) = (0.100, 0.104, 0.118);
-    const BOTTOM: (f32, f32, f32) = (0.012, 0.012, 0.018);
-    Sample::rgba(
+/// Graphite tile behind the mark: lighter at the top so it reads as glass.
+fn graphite(uy: f32) -> (f32, f32, f32) {
+    let t = uy.clamp(0.0, 1.0);
+    let t = t * t * (3.0 - 2.0 * t);
+    const TOP: (f32, f32, f32) = (0.185, 0.185, 0.220);
+    const BOTTOM: (f32, f32, f32) = (0.055, 0.055, 0.075);
+    (
         TOP.0 + (BOTTOM.0 - TOP.0) * t,
         TOP.1 + (BOTTOM.1 - TOP.1) * t,
         TOP.2 + (BOTTOM.2 - TOP.2) * t,
-        1.0,
     )
 }
 
-/// True if (x, y) lies inside the eight-point sparkle polygon.
-fn inside_star(x: f32, y: f32) -> bool {
-    let dx = x - STAR_X;
-    let dy = y - STAR_Y;
-    let r = STAR_R;
-    let inner = r * 0.42;
-    let pts = [
-        (0.0, -r),
-        (inner, -inner),
-        (r, 0.0),
-        (inner, inner),
-        (0.0, r),
-        (-inner, inner),
-        (-r, 0.0),
-        (-inner, -inner),
-    ];
-    let mut hit = false;
-    let mut j = pts.len() - 1;
-    for i in 0..pts.len() {
-        let (xi, yi) = pts[i];
-        let (xj, yj) = pts[j];
-        if (yi > dy) != (yj > dy) && dx < (xj - xi) * (dy - yi) / (yj - yi) + xi {
-            hit = !hit;
+/// Decode a PNG into straight-ish premultiplied BGRA via WIC.
+fn decode_png(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize)> {
+    unsafe {
+        // `create` can run before/inside tests, where COM is not initialised
+        // yet; a second call from the app simply returns S_FALSE.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = SHCreateMemStream(Some(bytes))?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, null_mut(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let conv = factory.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        conv.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 {
+            return None;
         }
-        j = i;
+        let mut buf = vec![0u8; w as usize * h as usize * 4];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut buf).ok()?;
+        Some((buf, w as usize, h as usize))
     }
-    hit
 }
 
-/// Render the icon at `size` pixels into straight (non-premultiplied) RGBA,
-/// top-down. Supersampling happens here so the encoder only has to pack bytes.
+/// Bilinear sample of a premultiplied BGRA image at fractional coordinates.
+fn sample(src: &[u8], w: usize, h: usize, x: f32, y: f32) -> Sample {
+    let x = x.clamp(0.0, (w - 1) as f32);
+    let y = y.clamp(0.0, (h - 1) as f32);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let fetch = |px: usize, py: usize| {
+        let o = (py * w + px) * 4;
+        Sample {
+            b: src[o] as f32 / 255.0,
+            g: src[o + 1] as f32 / 255.0,
+            r: src[o + 2] as f32 / 255.0,
+            a: src[o + 3] as f32 / 255.0,
+        }
+    };
+    let mix = |a: Sample, b: Sample, t: f32| Sample {
+        b: a.b + (b.b - a.b) * t,
+        g: a.g + (b.g - a.g) * t,
+        r: a.r + (b.r - a.r) * t,
+        a: a.a + (b.a - a.a) * t,
+    };
+    let top = mix(fetch(x0, y0), fetch(x1, y0), fx);
+    let bot = mix(fetch(x0, y1), fetch(x1, y1), fx);
+    mix(top, bot, fy)
+}
+
+/// Render the icon at `size` pixels into straight RGBA, top-down.
 fn render_rgba(size: usize) -> Vec<u8> {
+    let Some((src, sw, sh)) = decode_png(MARK) else {
+        return vec![0u8; size * size * 4];
+    };
     let ss = 4usize;
     let big = size * ss;
-    let mut acc = vec![Sample::default(); size * size];
+    let mut acc = vec![[0.0f32; 4]; size * size];
+
+    // The mark is 1.44:1, so it fits by width and stays centred vertically.
+    let margin = size as f32 * 0.09;
+    let draw_w = size as f32 - margin * 2.0;
+    let draw_h = draw_w * sh as f32 / sw as f32;
+    let dx = margin;
+    let dy = (size as f32 - draw_h) * 0.5;
 
     for sy in 0..big {
+        let py = (sy as f32 + 0.5) / ss as f32;
         for sx in 0..big {
-            // Sample centre in design space.
-            let x = (sx as f32 + 0.5) / ss as f32 * 32.0 / size as f32;
-            let y = (sy as f32 + 0.5) / ss as f32 * 32.0 / size as f32;
-            let d = sd_rrect(x, y, CAP_X, CAP_Y, CAP_W, CAP_H, CAP_R);
-            if d > 0.0 {
+            let px = (sx as f32 + 0.5) / ss as f32;
+            let d = sd_rrect(
+                px,
+                py,
+                0.55,
+                0.55,
+                size as f32 - 1.1,
+                size as f32 - 1.1,
+                size as f32 * 0.235,
+            );
+            if d > 1.0 {
                 continue;
             }
+            let cov = 1.0 - smoothstep(0.0, 0.9, d);
+            let (tr, tg, tb) = graphite(py / size as f32);
+            let tile = Sample {
+                r: tr * cov,
+                g: tg * cov,
+                b: tb * cov,
+                a: cov,
+            };
 
-            let uy = (y - CAP_Y) / CAP_H;
-            let mut c = graphite(uy);
+            // A hairline rim keeps the tile visible on a black taskbar.
+            let rim = 1.0 - smoothstep(0.0, 0.55, d.abs());
+            let tile = if d < 0.0 {
+                Sample {
+                    r: tile.r + 0.10 * rim * cov,
+                    g: tile.g + 0.10 * rim * cov,
+                    b: tile.b + 0.12 * rim * cov,
+                    a: tile.a,
+                }
+            } else {
+                tile
+            };
 
-            // Silver hairline around the silhouette. The width is given in
-            // pixels, not design units, so it stays roughly one pixel wide at
-            // every icon size instead of turning into a fat border at 48 px.
-            let rim = 16.0 / size as f32;
-            let edge = 1.0 - smoothstep(0.0, rim, -d);
-            if edge > 0.0 {
-                let silver = Sample::rgba(0.90, 0.92, 0.97, 0.68 * edge);
-                c = silver.over(c);
-            }
-
-            // Glass highlight: an inset bar that fades from the top edge down.
-            let hx = CAP_X + 1.8;
-            let hy = CAP_Y + 1.0;
-            let hw = CAP_W - 3.6;
-            let hh = CAP_H * 0.34;
-            if sd_rrect(x, y, hx, hy, hw, hh, hh * 0.5) <= 0.0 {
-                let fade = 1.0 - ((y - hy) / (CAP_H * 0.45)).clamp(0.0, 1.0);
-                let glint = Sample::rgba(1.0, 1.0, 1.0, 0.08 * fade);
-                c = glint.over(c);
-            }
-
-            // Sparkle on the right end, drawn last so it stays pure white.
-            if inside_star(x, y) {
-                c = Sample::rgba(1.0, 1.0, 1.0, 1.0).over(c);
-            }
-
-            // Sum the supersamples; the buffer is premultiplied, so a plain
-            // average survives anti-aliased edges without dark fringes.
+            let u = (px - dx) / draw_w;
+            let v = (py - dy) / draw_h;
+            let logo = if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                sample(
+                    &src,
+                    sw,
+                    sh,
+                    u * (sw - 1) as f32,
+                    v * (sh - 1) as f32,
+                )
+            } else {
+                Sample::default()
+            };
+            let c = logo.over(tile);
             let cell = &mut acc[(sy / ss) * size + (sx / ss)];
-            cell.r += c.r;
-            cell.g += c.g;
-            cell.b += c.b;
-            cell.a += c.a;
+            cell[0] += c.r;
+            cell[1] += c.g;
+            cell[2] += c.b;
+            cell[3] += c.a;
         }
     }
 
-    // Average the premultiplied samples, then un-premultiply for the icon.
+    // Average the supersamples, then un-premultiply for the icon encoder.
     let n = (ss * ss) as f32;
     let mut out = vec![0u8; size * size * 4];
     for i in 0..size * size {
         let s = acc[i];
-        let a = (s.a / n).clamp(0.0, 1.0);
+        let a = (s[3] / n).clamp(0.0, 1.0);
         let (r, g, b) = if a > 0.0001 {
-            (s.r / n / a, s.g / n / a, s.b / n / a)
+            (s[0] / n / a, s[1] / n / a, s[2] / n / a)
         } else {
             (0.0, 0.0, 0.0)
         };
@@ -238,7 +280,7 @@ fn encode_icon_image(size: usize, rgba: &[u8]) -> Vec<u8> {
     v
 }
 
-/// Build the island icon at the size the notification area asks for.
+/// Build the branded icon at the size the notification area asks for.
 pub fn create() -> Option<HICON> {
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 48) as usize;
     let rgba = render_rgba(size);
@@ -261,25 +303,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capsule_is_opaque_and_corners_are_clear() {
+    fn tile_is_opaque_and_corners_are_clear() {
         let px = render_rgba(32);
         assert_eq!(px.len(), 32 * 32 * 4);
         assert_eq!(px[3], 0, "top-left corner must stay transparent");
         assert_eq!(px[(31 * 32 + 31) * 4 + 3], 0, "bottom-right corner");
         let centre = (16 * 32 + 16) * 4;
-        assert!(px[centre + 3] > 240, "capsule centre must be opaque");
-        assert!(
-            px[centre] < 48 && px[centre + 1] < 48 && px[centre + 2] < 56,
-            "body must be black, got {:?}",
-            &px[centre..centre + 3]
-        );
-        // Something in the sprite has to be bright: the silver rim and the
-        // sparkle are what make the black pill visible on a dark taskbar.
+        assert!(px[centre + 3] > 240, "tile centre must be opaque");
+        // The mark is silver on graphite: both very light and dark pixels
+        // have to exist, otherwise the icon would vanish on one taskbar.
         let brightest = px.chunks_exact(4).map(|p| p[0].max(p[1]).max(p[2])).max();
-        assert!(
-            brightest.unwrap_or(0) > 200,
-            "icon needs a bright rim or sparkle"
-        );
+        assert!(brightest.unwrap_or(0) > 190, "icon needs the bright mark");
+        let darkest = px
+            .chunks_exact(4)
+            .filter(|p| p[3] > 240)
+            .map(|p| p[0].max(p[1]).max(p[2]))
+            .min();
+        assert!(darkest.unwrap_or(255) < 90, "icon needs the dark tile");
     }
 
     #[test]

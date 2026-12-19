@@ -777,8 +777,9 @@ fn main() {
             // the copy below it is the desktop itself, then refresh the blurred
             // backdrop a few times per second. At 100 % opacity the island is
             // solid, nothing is captured and it appears in screenshots as usual.
-            let want_backdrop =
-                app.settings.skin == IslandSkin::Static && app.settings.opacity < 100;
+            let want_backdrop = app.settings.island_blur
+                && app.settings.skin == IslandSkin::Static
+                && app.settings.opacity < 100;
             if want_backdrop != backdrop_excl {
                 let aff = if want_backdrop {
                     WDA_EXCLUDEFROMCAPTURE
@@ -795,9 +796,11 @@ fn main() {
             }
             if want_backdrop && backdrop_ok && !app.hidden && Instant::now() >= next_backdrop {
                 refresh_backdrop(&mut renderer, app, win_x, win_y);
-                // Keep up with windows moving behind the island while it is
-                // open; the idle pill can be lazier.
-                let ms = if app.expanded || app.t < 0.999 { 60 } else { 160 };
+                // Frosted wallpaper does not need a video-rate refresh: a slow
+                // capture keeps the desktop compositor (and any video playing
+                // behind the island) at full speed. The collapsed pill is even
+                // lazier, so an idle island costs almost nothing.
+                let ms = if app.t > 0.01 { 180 } else { 1500 };
                 next_backdrop = Instant::now() + Duration::from_millis(ms);
                 app.dirty = true;
             }

@@ -125,6 +125,13 @@ pub struct Settings {
     pub accent_color: u32,
     /// Island background opacity in percent (40..=100).
     pub opacity: u32,
+    /// Frost the desktop behind the translucent island. With this off the
+    /// island still lets the wallpaper through, but no screen capture runs.
+    pub island_blur: bool,
+    /// Settings window background opacity in percent (55..=100).
+    pub window_opacity: u32,
+    /// Frost the desktop behind the settings window.
+    pub window_blur: bool,
     /// Show a clock in the collapsed capsule when no media is playing.
     pub clock_in_island: bool,
     /// Include seconds in that clock.
@@ -205,6 +212,9 @@ impl Default for Settings {
             island_color: None,
             accent_color: DEFAULT_ACCENT,
             opacity: 100,
+            island_blur: true,
+            window_opacity: 82,
+            window_blur: true,
             clock_in_island: true,
             clock_seconds: true,
             time_format: TimeFormat::Auto,
@@ -697,6 +707,17 @@ pub fn load_settings() -> Settings {
                     s.opacity = pct.clamp(40, 100);
                 }
             }
+            if let Some(v) = line.strip_prefix("island_blur=") {
+                s.island_blur = v.trim() != "0";
+            }
+            if let Some(v) = line.strip_prefix("window_opacity=") {
+                if let Ok(pct) = v.trim().parse::<u32>() {
+                    s.window_opacity = pct.clamp(55, 100);
+                }
+            }
+            if let Some(v) = line.strip_prefix("window_blur=") {
+                s.window_blur = v.trim() != "0";
+            }
             if let Some(v) = line.strip_prefix("newyear_snow=") {
                 s.new_year_snow = v.trim() != "0";
             }
@@ -934,7 +955,7 @@ pub fn save_settings(s: &Settings) {
     let discord_token = s.discord_token.replace(['\r', '\n'], " ");
     let discord_refresh = s.discord_refresh.replace(['\r', '\n'], " ");
     let text = format!(
-                "hide_in_games={}\nautostart={}\nhide_for_apps={}\napps={}\nshape={}\nskin={}\ntheme={}\ncolor={}\naccent={:06X}\nopacity={}\nclock={}\nclock_seconds={}\ntime_format={}\nbattery={}\nhide_idle_dots={}\nhidden_tabs={}\ndock_enabled={}\ndock={}\nopen_delay={}\nclose_delay={}\neq_gain={}\nui_scale={}\nwidth={}\nweather_city={}\nupdate_repo={}\ndiscord_client_id={}\ndiscord_token={}\ndiscord_refresh={}\ndiscord_expires={}\nai_base={}\nai_key={}\nai_model={}\nai_mode={}\nai_system={}\nai_workspace={}\nai_agent={}\nai_confirm={}\nnickname={}\nwelcome_seen={}\nchat_panel_h={}\nnewyear_snow={}\nnewyear_garland={}\n",
+                "hide_in_games={}\nautostart={}\nhide_for_apps={}\napps={}\nshape={}\nskin={}\ntheme={}\ncolor={}\naccent={:06X}\nopacity={}\nisland_blur={}\nwindow_opacity={}\nwindow_blur={}\nclock={}\nclock_seconds={}\ntime_format={}\nbattery={}\nhide_idle_dots={}\nhidden_tabs={}\ndock_enabled={}\ndock={}\nopen_delay={}\nclose_delay={}\neq_gain={}\nui_scale={}\nwidth={}\nweather_city={}\nupdate_repo={}\ndiscord_client_id={}\ndiscord_token={}\ndiscord_refresh={}\ndiscord_expires={}\nai_base={}\nai_key={}\nai_model={}\nai_mode={}\nai_system={}\nai_workspace={}\nai_agent={}\nai_confirm={}\nnickname={}\nwelcome_seen={}\nchat_panel_h={}\nnewyear_snow={}\nnewyear_garland={}\n",
         if s.hide_in_games { 1 } else { 0 },
         if s.autostart { 1 } else { 0 },
         if s.hide_for_apps { 1 } else { 0 },
@@ -945,6 +966,9 @@ pub fn save_settings(s: &Settings) {
         color,
         s.accent_color & 0xFFFFFF,
         s.opacity.clamp(40, 100),
+        if s.island_blur { 1 } else { 0 },
+        s.window_opacity.clamp(55, 100),
+        if s.window_blur { 1 } else { 0 },
         if s.clock_in_island { 1 } else { 0 },
         if s.clock_seconds { 1 } else { 0 },
         time_format,
