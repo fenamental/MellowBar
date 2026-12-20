@@ -232,13 +232,12 @@ impl Command {
     }
     fn command_icon(cmd: Command) -> Option<String> {
         match cmd {
-            Command::Settings | Command::ToggleBlur => std::env::current_exe()
-                .ok()
-                .map(|p| p.to_string_lossy().to_string()),
             Command::Downloads => std::env::var("USERPROFILE")
                 .ok()
                 .map(|p| format!("{p}\\Downloads")),
-            Command::Github => None,
+            _ => std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string()),
         }
     }
     fn keys(self) -> &'static str {
@@ -284,6 +283,16 @@ fn display_program_name(name: &str) -> String {
         name[..name.len() - 4].to_string()
     } else {
         name.to_string()
+    }
+}
+
+/// Shortcut targets are shown without the `.lnk` suffix in subtitles too.
+fn clean_shortcut_path(path: &str) -> String {
+    let low = path.to_ascii_lowercase();
+    if low.ends_with(".lnk") && path.len() > 4 {
+        path[..path.len() - 4].to_string()
+    } else {
+        path.to_string()
     }
 }
 
@@ -486,11 +495,10 @@ fn walk_files(dir: &Path, depth: usize, out: &mut Vec<FileEntry>, count: &Atomic
             }
             subdirs.push(path);
         } else if ft.is_file() {
-            // Only programs and shortcuts belong in the launcher.
+            // Only executable programs; shortcuts are covered by the Start
+            // Menu app list (and shown as apps, never as .lnk files).
             let low = name.to_ascii_lowercase();
-            let is_exe = low.ends_with(".exe");
-            let is_lnk = low.ends_with(".lnk");
-            if !is_exe && !is_lnk {
+            if !low.ends_with(".exe") {
                 continue;
             }
             if name.starts_with('~')
@@ -503,9 +511,6 @@ fn walk_files(dir: &Path, depth: usize, out: &mut Vec<FileEntry>, count: &Atomic
                 || low.contains("updater")
             {
                 continue;
-            }
-            if is_lnk && path.to_string_lossy().to_lowercase().contains("\\start menu\\") {
-                continue; // already listed as an application
             }
             if name.len() > 160 {
                 continue;
@@ -713,7 +718,7 @@ impl Quick {
             for a in self.apps.iter().filter(|a| !skip_app_name(&a.name)).take(8) {
                 rows.push(Row {
                     title: a.name.clone(),
-                    sub: a.path.clone(),
+                    sub: clean_shortcut_path(&a.path),
                     kind: Kind::App,
                     icon: Some(a.path.clone()),
                     action: Action::Open(a.path.clone()),
@@ -770,7 +775,7 @@ impl Quick {
                         s + 25,
                         Row {
                             title: a.name.clone(),
-                            sub: a.path.clone(),
+                            sub: clean_shortcut_path(&a.path),
                             kind: Kind::App,
                             icon: Some(a.path.clone()),
                             action: Action::Open(a.path.clone()),

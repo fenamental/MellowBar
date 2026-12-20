@@ -1898,7 +1898,7 @@ impl Renderer {
             }
             return;
         }
-        if self.proc_icons_tried.len() >= 96 {
+        if self.proc_icons_tried.len() >= 512 {
             self.proc_icons_tried.clear();
             self.proc_icons.clear();
         }
@@ -1928,10 +1928,15 @@ impl Renderer {
                     None => self.rt.CreateBitmapFromWicBitmap(&src, None).ok(),
                 };
                 if let Some(bmp) = bmp {
-                    if self.proc_icons.len() >= 24 {
+                    // When the bitmap cache fills up, forget the "tried" marks
+                    // too — otherwise all following icons would look "known"
+                    // but have no bitmap and fall back to letters forever.
+                    if self.proc_icons.len() >= 128 {
                         self.proc_icons.clear();
+                        self.proc_icons_tried.clear();
                     }
                     self.proc_icons.insert(key.to_string(), bmp);
+                    self.proc_icons_tried.insert(key.to_string());
                 }
             }
             let _ = DestroyIcon(icon);
