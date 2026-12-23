@@ -371,14 +371,14 @@ fn palette_for(light: bool, accent: Color) -> Pal {
         }
     } else {
         Pal {
-            bg0: Color::rgb(0x1D1D1F),
-            bg1: Color::rgb(0x1D1D1F),
-            side: Color::rgba(0xFFFFFF, 0.018),
+            bg0: Color::rgb(0x111112),
+            bg1: Color::rgb(0x111112),
+            side: Color::rgba(0xFFFFFF, 0.02),
             card: Color::rgba(0xFFFFFF, 0.045),
-            line: Color::rgba(0xFFFFFF, 0.082),
+            line: Color::rgba(0xFFFFFF, 0.075),
             text: Color::rgb(0xF4F4F6),
             muted: Color::rgba(0xFFFFFF, 0.60),
-            dim: Color::rgba(0xFFFFFF, 0.36),
+            dim: Color::rgba(0xFFFFFF, 0.34),
             light: false,
             accent,
             accent_text,
@@ -2532,36 +2532,27 @@ impl SettingsUi {
         draw_logo(r, mx + 3.0, my + 3.0, tile - 6.0, tile - 6.0);
 
         let tx = mx + tile + 12.0;
-        r.text(
-            "MellowBar",
-            tx,
-            my + 8.0,
-            220.0,
-            22.0,
-            15.5,
-            700,
-            Align::Left,
-            p.text,
-        );
-        let vw = r.text_width("Настройки", 9.0, 600);
+        let head_cy = my + tile * 0.5;
+        r.text_cy("MellowBar", tx, head_cy, 220.0, 15.5, 700, Align::Left, p.text);
+        let vw = r.text_width("Настройки", 9.4, 600);
         let word_w = r.text_width("MellowBar", 15.5, 700);
         let pill_x = tx + word_w + 12.0;
-        let pill_w = vw + 22.0;
+        let pill_w = vw + 24.0;
+        let pill_h = 20.0;
         r.fill_rrect(
             pill_x,
-            my + 10.0,
+            head_cy - pill_h * 0.5,
             pill_w,
-            17.0,
-            8.5,
-            p.ov(0.06),
+            pill_h,
+            pill_h * 0.5,
+            p.ov(0.07),
         );
-        r.text(
+        r.text_cy(
             "Настройки",
             pill_x,
-            my + 9.0,
+            head_cy,
             pill_w,
-            18.0,
-            9.0,
+            9.4,
             600,
             Align::Center,
             p.muted,
@@ -2569,7 +2560,7 @@ impl SettingsUi {
 
         // Close button.
         let cx = W - MARGIN - 28.0;
-        let cy = MARGIN + 32.0;
+        let cy = head_cy;
         let close = Hit::Close;
         let hover = self.hover == Some(close);
         if hover {
@@ -3785,7 +3776,7 @@ impl SettingsUi {
         let sw = w - 32.0;
         let sh = 236.0;
         // Flat single-colour stage: no gradients, no blobs.
-        r.fill_rrect(sx, sy, sw, sh, 13.0, Color::rgb(0x202023));
+        r.fill_rrect(sx, sy, sw, sh, 13.0, Color::rgb(0x19191B));
         r.push_axis_clip(sx, sy, sw, sh);
 
         // ---- the real island ------------------------------------------------

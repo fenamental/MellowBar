@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{ScreenToClient, HBRUSH};
+use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
@@ -33,7 +33,10 @@ pub const H: f32 = 520.0;
 const ZOOM: f32 = 1.15;
 const MARGIN: f32 = 14.0;
 const CARD_W: f32 = W - MARGIN * 2.0;
-const CARD_H: f32 = H - MARGIN * 2.0;
+/// Compact search-bar height (the palette opens as just this bar).
+const BAR_H: f32 = 58.0;
+/// Room kept under the card for the drop shadow.
+const BOTTOM_PAD: f32 = 24.0;
 const ROW_H: f32 = 50.0;
 const VISIBLE_ROWS: usize = 7;
 const MAX_FILES: usize = 200_000;
@@ -581,6 +584,12 @@ struct Quick {
     file_count: Arc<AtomicUsize>,
     index_started: bool,
     icons: (HICON, HICON),
+    /// How many rows currently fit (updated while the palette expands).
+    vis_rows: usize,
+    /// Current window height in logical pixels (compact bar .. full list).
+    cur_h: f32,
+    /// Expansion progress: 0 = compact search bar, 1 = full results list.
+    expand_t: f32,
     /// Alt+Shift / Ctrl+Shift language switch: remember the layout before the
     /// combo and check shortly after key release whether the system switched
     /// it; if not, switch it ourselves.
@@ -653,6 +662,9 @@ impl Quick {
             file_count: Arc::new(AtomicUsize::new(0)),
             index_started: false,
             icons: (HICON(null_mut()), HICON(null_mut())),
+            vis_rows: VISIBLE_ROWS,
+            cur_h: MARGIN + BAR_H + BOTTOM_PAD,
+            expand_t: 0.0,
             lang_pending: false,
             lang_before: 0,
             lang_at: Instant::now(),
@@ -678,7 +690,7 @@ impl Quick {
     }
 
     fn visible_rows(&self) -> usize {
-        VISIBLE_ROWS
+        self.vis_rows.max(1)
     }
 
     fn clamp_selection(&mut self) {
@@ -706,24 +718,7 @@ impl Quick {
         let q = self.query.trim().to_lowercase();
         let mut rows: Vec<Row> = Vec::new();
         if q.is_empty() {
-            for cmd in Command::ALL {
-                rows.push(Row {
-                    title: cmd.title(app).to_string(),
-                    sub: cmd.desc().to_string(),
-                    kind: Kind::Command,
-                    icon: Command::command_icon(cmd),
-                    action: Action::Command(cmd),
-                });
-            }
-            for a in self.apps.iter().filter(|a| !skip_app_name(&a.name)).take(8) {
-                rows.push(Row {
-                    title: a.name.clone(),
-                    sub: clean_shortcut_path(&a.path),
-                    kind: Kind::App,
-                    icon: Some(a.path.clone()),
-                    action: Action::Open(a.path.clone()),
-                });
-            }
+            // Compact bar only: no suggestions until the user types.
         } else {
             let tokens: Vec<&str> = q.split_whitespace().collect();
             let score = |hay: &str| -> Option<i32> {
@@ -880,10 +875,15 @@ impl Quick {
             return;
         };
         let ease = 1.0 - (1.0 - self.open_t.clamp(0.0, 1.0)).powi(3);
+        let ex = 1.0 - (1.0 - self.expand_t.clamp(0.0, 1.0)).powi(3);
+        let full_card = H - MARGIN - BOTTOM_PAD;
+        let card_h = BAR_H + (full_card - BAR_H) * ex;
+        let cur_h = MARGIN + card_h + BOTTOM_PAD;
+        self.cur_h = cur_h;
         let k = 1.0 - 0.03 * (1.0 - ease);
         r.begin();
         if k < 0.9999 {
-            r.push_transform(W * 0.5 * (1.0 - k), H * 0.5 * (1.0 - k), k);
+            r.push_transform(W * 0.5 * (1.0 - k), cur_h * 0.5 * (1.0 - k), k);
         }
         self.draw(&mut r, app);
         if k < 0.9999 {
@@ -891,20 +891,24 @@ impl Quick {
         }
         r.end();
         if !self.hwnd.0.is_null() {
-            r.present_faded_size(self.hwnd, W, H, ease);
+            r.present_faded_size(self.hwnd, W, cur_h, ease);
         }
         self.renderer = Some(r);
         self.dirty = false;
     }
 
     fn draw(&mut self, r: &mut Renderer, app: &App) {
-        let accent = Color::rgba(0xFFFFFF, 0.78);
         let text = Color::rgb(0xF2F2F4);
         let muted = Color::rgba(0xFFFFFF, 0.58);
         let dim = Color::rgba(0xFFFFFF, 0.36);
         let line = Color::rgba(0xFFFFFF, 0.08);
 
-        // Shadow + card.
+        let cur_h = self.cur_h.max(MARGIN + BAR_H + BOTTOM_PAD);
+        let card_h = (cur_h - MARGIN - BOTTOM_PAD).max(BAR_H);
+        let card_bottom = MARGIN + card_h;
+
+        // Shadow + flat card whose height animates between the compact bar and
+        // the full results panel.
         for i in (0..7).rev() {
             let grow = i as f32 * 2.2;
             let a = 0.032 * (1.0 - i as f32 / 8.0);
@@ -912,70 +916,86 @@ impl Quick {
                 MARGIN - grow,
                 MARGIN - grow + 8.0,
                 CARD_W + grow * 2.0,
-                CARD_H + grow * 2.0,
+                card_h + grow * 2.0,
                 18.0 + grow,
                 Color::rgba(0x000000, a),
             );
         }
-        // Flat single-colour palette background.
-        r.fill_rrect(MARGIN, MARGIN, CARD_W, CARD_H, 18.0, Color::rgb(0x1E1E20));
+        r.fill_rrect(MARGIN, MARGIN, CARD_W, card_h, 18.0, Color::rgb(0x1E1E20));
         r.stroke_rrect(
             MARGIN + 0.5,
             MARGIN + 0.5,
             CARD_W - 1.0,
-            CARD_H - 1.0,
+            card_h - 1.0,
             17.5,
             1.0,
             Color::rgba(0xFFFFFF, 0.10),
             false,
         );
 
-        // Search field.
+        // Search field row.
+        let bar_cy = MARGIN + BAR_H * 0.5;
         let sx = MARGIN + 22.0;
-        let sy = MARGIN + 15.0;
-        let scy = sy + 11.0;
-        r.fill_circle(sx + 6.0, scy, 5.2, dim);
-        r.fill_circle(sx + 6.0, scy, 3.4, Color::rgb(0x1E1E20));
-        r.line(sx + 10.0, scy + 4.0, sx + 14.5, scy + 8.5, 1.7, dim);
-        let tx = sx + 26.0;
-        let tw = CARD_W - 70.0;
+        r.fill_circle(sx + 6.0, bar_cy, 5.2, dim);
+        r.fill_circle(sx + 6.0, bar_cy, 3.4, Color::rgb(0x1E1E20));
+        r.line(sx + 10.0, bar_cy + 4.0, sx + 14.5, bar_cy + 8.5, 1.7, dim);
+        let tx = sx + 28.0;
+        let tw = CARD_W - 74.0;
         let q = self.query.as_str();
         if q.is_empty() {
-            r.text(
-                "Поиск приложений, файлов и команд…",
+            r.text_cy(
+                "Файлы, приложения, команды · mods — магазин модов",
                 tx,
-                sy,
+                bar_cy,
                 tw,
-                24.0,
-                14.0,
+                14.5,
                 450,
                 Align::Left,
                 dim,
             );
         } else {
-            r.text(q, tx, sy, tw, 24.0, 14.0, 500, Align::Left, text);
+            r.text_cy(q, tx, bar_cy, tw, 14.5, 500, Align::Left, text);
         }
-        // Caret.
         let caret_x = if q.is_empty() {
             tx
         } else {
-            tx + r.text_width(q, 14.0, 500)
+            tx + r.text_width(q, 14.5, 500)
         };
-        if (Instant::now().duration_since(self.opened_at).as_secs_f32() * 1.9).fract() < 0.58 {
-            r.fill_rect(caret_x + 1.0, sy + 3.0, 1.6, 18.0, accent);
+        if !q.is_empty()
+            && (Instant::now().duration_since(self.opened_at).as_secs_f32() * 1.9).fract() < 0.58
+        {
+            r.fill_rect(caret_x + 1.0, bar_cy - 10.0, 1.6, 20.0, Color::rgba(0xFFFFFF, 0.78));
         }
-        r.fill_rect(MARGIN + 1.0, MARGIN + 52.0, CARD_W - 2.0, 1.0, line);
+
+        let exp = self.expand_t.clamp(0.0, 1.0);
+        if exp <= 0.004 {
+            self.vis_rows = VISIBLE_ROWS;
+            self.row_hits.clear();
+            return;
+        }
+
+        // Everything below the search bar lives inside the card and is clipped
+        // to it, so early animation frames never draw outside the rounded box.
+        r.push_axis_clip(MARGIN + 1.0, MARGIN + BAR_H, CARD_W - 2.0, (card_h - BAR_H).max(0.0));
+        let divider_y = MARGIN + BAR_H;
+        r.fill_rect(
+            MARGIN + 1.0,
+            divider_y,
+            CARD_W - 2.0,
+            1.0,
+            Color::rgba(0xFFFFFF, 0.08 * exp),
+        );
+
+        let header_y = MARGIN + 66.0;
+        let list_top = MARGIN + 86.0;
+        let footer_line = card_bottom - 40.0;
+        let fy = footer_line + 12.0;
+        let avail = (footer_line - list_top).max(0.0);
+        let vis = ((avail / ROW_H).floor() as usize).clamp(1, VISIBLE_ROWS);
+        self.vis_rows = vis;
 
         // Section header.
-        let list_top = MARGIN + 86.0;
-        let list_h = ROW_H * VISIBLE_ROWS as f32;
-        let list_bottom = list_top + list_h;
-        let header_y = MARGIN + 63.0;
-        let header = if q.is_empty() {
-            "ПОДСКАЗКИ"
-        } else {
-            "РЕЗУЛЬТАТЫ"
-        };
+        let header = "РЕЗУЛЬТАТЫ";
         r.text(
             header,
             MARGIN + 24.0,
@@ -987,19 +1007,16 @@ impl Quick {
             Align::Left,
             dim,
         );
-        // Indexing / result count status on the right.
-        let (indices_done, file_total) = if let Ok(g) = self.files.try_lock() {
+        let (indices_done, _file_total) = if let Ok(g) = self.files.try_lock() {
             (g.done, g.files.len())
         } else {
             (true, self.file_count.load(Ordering::Relaxed))
         };
         let status = if !indices_done {
             format!(
-                "Индексация файлов: {}…",
+                "Индексация: {}…",
                 self.file_count.load(Ordering::Relaxed)
             )
-        } else if q.is_empty() {
-            format!("{} приложений · {} файлов", self.apps.len(), file_total)
         } else {
             format!("Найдено: {}", self.rows.len())
         };
@@ -1019,26 +1036,26 @@ impl Quick {
         self.row_hits.clear();
         let row_x = MARGIN + 8.0;
         let row_w = CARD_W - 16.0;
-        let vis = self.visible_rows();
         if self.rows.is_empty() {
-            let msg = if q.is_empty() {
-                "Начните вводить название приложения, файла или команды"
-            } else if !indices_done {
-                "Файлы ещё индексируются — приложения и команды уже доступны"
-            } else {
-                "Ничего не найдено"
-            };
-            r.text(
-                msg,
-                MARGIN + 24.0,
-                list_top + 40.0,
-                CARD_W - 48.0,
-                22.0,
-                11.0,
-                500,
-                Align::Center,
-                muted,
-            );
+            if avail > 24.0 {
+                let msg = if !indices_done {
+                    "Файлы ещё индексируются — приложения и команды уже доступны"
+                } else {
+                    "Ничего не найдено"
+                };
+                let msg_y = list_top + ((avail - 22.0) * 0.5).max(0.0);
+                r.text(
+                    msg,
+                    MARGIN + 24.0,
+                    msg_y,
+                    CARD_W - 48.0,
+                    22.0,
+                    11.0,
+                    500,
+                    Align::Center,
+                    muted,
+                );
+            }
         } else {
             let start = self.scroll.min(self.rows.len().saturating_sub(1));
             let end = (start + vis).min(self.rows.len());
@@ -1076,7 +1093,6 @@ impl Quick {
                         Color::rgba(0xFFFFFF, 0.045),
                     );
                 }
-                // Badge.
                 let bx = row_x + 12.0;
                 let by = vy + 8.0;
                 let bs = 30.0;
@@ -1116,7 +1132,6 @@ impl Quick {
                         badge_fg,
                     );
                 }
-                // Title + subtitle.
                 let text_x = bx + bs + 12.0;
                 let text_w = row_w - (text_x - row_x) - 112.0;
                 r.text(
@@ -1141,7 +1156,6 @@ impl Quick {
                     Align::Left,
                     muted,
                 );
-                // Right side tag.
                 r.text(
                     row.kind.label(),
                     row_x + row_w - 108.0,
@@ -1155,70 +1169,71 @@ impl Quick {
                 );
                 self.row_hits.push((i, row_x, vy + 1.0, row_w, ROW_H - 4.0));
             }
-            // Scrollbar.
-            if self.rows.len() > vis {
+            if self.rows.len() > vis && avail > ROW_H {
                 let track_x = MARGIN + CARD_W - 9.0;
                 let track_y = list_top + 4.0;
-                let track_h = list_h - 8.0;
+                let track_h = (avail - 8.0).max(20.0);
                 r.fill_rrect(track_x, track_y, 3.0, track_h, 1.5, Color::rgba(0xFFFFFF, 0.04));
                 let thumb_h = (track_h * vis as f32 / self.rows.len() as f32).clamp(28.0, track_h);
                 let max_scroll = self.rows.len() - vis;
                 let ty = track_y
                     + (track_h - thumb_h) * (self.scroll as f32 / max_scroll.max(1) as f32);
-                r.fill_rrect(track_x, ty, 3.0, thumb_h, 1.5, accent.with_a(0.65));
+                r.fill_rrect(track_x, ty, 3.0, thumb_h, 1.5, Color::rgba(0xFFFFFF, 0.30));
             }
         }
 
-        // Footer.
-        r.fill_rect(MARGIN + 1.0, list_bottom + 6.0, CARD_W - 2.0, 1.0, line);
-        let fy = list_bottom + 18.0;
-        r.text(
-            "Быстрый запуск",
-            MARGIN + 24.0,
-            fy,
-            180.0,
-            18.0,
-            9.2,
-            600,
-            Align::Left,
-            muted,
-        );
-        let hot = pretty_hotkey(&app.settings.quick_hotkey);
-        let hw = r.text_width(&hot, 8.8, 600) + 18.0;
-        let hx = MARGIN + 130.0;
-        r.fill_rrect(hx, fy - 1.0, hw, 20.0, 6.0, Color::rgba(0xFFFFFF, 0.07));
-        r.stroke_rrect(
-            hx + 0.5,
-            fy - 0.5,
-            hw - 1.0,
-            19.0,
-            5.5,
-            1.0,
-            Color::rgba(0xFFFFFF, 0.10),
-            false,
-        );
-        r.text(
-            &hot,
-            hx,
-            fy + 2.0,
-            hw,
-            15.0,
-            8.8,
-            600,
-            Align::Center,
-            Color::rgba(0xFFFFFF, 0.82),
-        );
-        r.text(
-            "↑↓ выбрать · Enter открыть · Ctrl+Enter показать в папке · Esc закрыть",
-            MARGIN + CARD_W - 520.0,
-            fy + 1.0,
-            496.0,
-            16.0,
-            8.6,
-            450,
-            Align::Right,
-            dim,
-        );
+        // Footer (appears once the panel has grown enough to hold it).
+        if footer_line > list_top + 20.0 {
+            r.fill_rect(MARGIN + 1.0, footer_line, CARD_W - 2.0, 1.0, line);
+            r.text(
+                "Быстрый запуск",
+                MARGIN + 24.0,
+                fy,
+                180.0,
+                18.0,
+                9.2,
+                600,
+                Align::Left,
+                muted,
+            );
+            let hot = pretty_hotkey(&app.settings.quick_hotkey);
+            let hw = r.text_width(&hot, 8.8, 600) + 18.0;
+            let hx = MARGIN + 130.0;
+            r.fill_rrect(hx, fy - 1.0, hw, 20.0, 6.0, Color::rgba(0xFFFFFF, 0.07));
+            r.stroke_rrect(
+                hx + 0.5,
+                fy - 0.5,
+                hw - 1.0,
+                19.0,
+                5.5,
+                1.0,
+                Color::rgba(0xFFFFFF, 0.10),
+                false,
+            );
+            r.text(
+                &hot,
+                hx,
+                fy + 2.0,
+                hw,
+                15.0,
+                8.8,
+                600,
+                Align::Center,
+                Color::rgba(0xFFFFFF, 0.82),
+            );
+            r.text(
+                "↑↓ выбрать · Enter открыть · Ctrl+Enter показать в папке · Esc закрыть",
+                MARGIN + CARD_W - 520.0,
+                fy + 1.0,
+                496.0,
+                16.0,
+                8.6,
+                450,
+                Align::Right,
+                dim,
+            );
+        }
+        r.pop_axis_clip();
     }
 }
 
@@ -1535,6 +1550,9 @@ pub fn open(app: &mut App) {
         q.query.clear();
         q.lang_pending = false;
         q.lbtn_down = false;
+        q.expand_t = 0.0;
+        q.vis_rows = VISIBLE_ROWS;
+        q.cur_h = MARGIN + BAR_H + BOTTOM_PAD;
         q.sel = 0;
         q.scroll = 0;
         q.hover = None;
@@ -1594,6 +1612,21 @@ pub fn tick(app: &mut App) {
             if cur == q.lang_before {
                 cycle_layout();
             }
+        }
+        // Compact search bar expands into the results list as soon as there is
+        // a query, and folds back when the query is cleared.
+        let ex_target = if q.closing || q.query.trim().is_empty() { 0.0 } else { 1.0 };
+        if (q.expand_t - ex_target).abs() > 0.001 {
+            let dur = if ex_target > q.expand_t { 0.13 } else { 0.10 };
+            let step = q.dt / dur;
+            if q.expand_t < ex_target {
+                q.expand_t = (q.expand_t + step).min(ex_target);
+            } else {
+                q.expand_t = (q.expand_t - step).max(ex_target);
+            }
+            q.dirty = true;
+        } else {
+            q.expand_t = ex_target;
         }
         let target = if q.closing { 0.0 } else { 1.0 };
         // Clicking anywhere outside the palette dismisses it, regardless of
