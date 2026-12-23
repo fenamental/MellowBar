@@ -921,7 +921,7 @@ impl Quick {
                 Color::rgba(0x000000, a),
             );
         }
-        r.fill_rrect(MARGIN, MARGIN, CARD_W, card_h, 18.0, Color::rgb(0x1E1E20));
+        r.fill_rrect(MARGIN, MARGIN, CARD_W, card_h, 18.0, Color::rgb(0x101012));
         r.stroke_rrect(
             MARGIN + 0.5,
             MARGIN + 0.5,
@@ -937,14 +937,14 @@ impl Quick {
         let bar_cy = MARGIN + BAR_H * 0.5;
         let sx = MARGIN + 22.0;
         r.fill_circle(sx + 6.0, bar_cy, 5.2, dim);
-        r.fill_circle(sx + 6.0, bar_cy, 3.4, Color::rgb(0x1E1E20));
+        r.fill_circle(sx + 6.0, bar_cy, 3.4, Color::rgb(0x101012));
         r.line(sx + 10.0, bar_cy + 4.0, sx + 14.5, bar_cy + 8.5, 1.7, dim);
         let tx = sx + 28.0;
         let tw = CARD_W - 74.0;
         let q = self.query.as_str();
         if q.is_empty() {
             r.text_cy(
-                "Файлы, приложения, команды · mods — магазин модов",
+                "Файлы, приложения, команды",
                 tx,
                 bar_cy,
                 tw,

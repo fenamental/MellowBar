@@ -371,12 +371,12 @@ fn palette_for(light: bool, accent: Color) -> Pal {
         }
     } else {
         Pal {
-            bg0: Color::rgb(0x111112),
-            bg1: Color::rgb(0x111112),
-            side: Color::rgba(0xFFFFFF, 0.02),
-            card: Color::rgba(0xFFFFFF, 0.045),
-            line: Color::rgba(0xFFFFFF, 0.075),
-            text: Color::rgb(0xF4F4F6),
+            bg0: Color::rgb(0x0A0A0B),
+            bg1: Color::rgb(0x0A0A0B),
+            side: Color::rgba(0xFFFFFF, 0.025),
+            card: Color::rgba(0xFFFFFF, 0.05),
+            line: Color::rgba(0xFFFFFF, 0.08),
+            text: Color::rgb(0xF5F5F6),
             muted: Color::rgba(0xFFFFFF, 0.60),
             dim: Color::rgba(0xFFFFFF, 0.34),
             light: false,
@@ -2518,7 +2518,7 @@ impl SettingsUi {
         let mx = MARGIN + 20.0;
         let my = MARGIN + 15.0;
         let tile = 38.0;
-        r.fill_rrect(mx, my, tile, tile, 11.0, Color::rgb(0x262628));
+        r.fill_rrect(mx, my, tile, tile, 11.0, Color::rgb(0x1B1B1D));
         r.stroke_rrect(
             mx + 0.5,
             my + 0.5,
@@ -3776,7 +3776,7 @@ impl SettingsUi {
         let sw = w - 32.0;
         let sh = 236.0;
         // Flat single-colour stage: no gradients, no blobs.
-        r.fill_rrect(sx, sy, sw, sh, 13.0, Color::rgb(0x19191B));
+        r.fill_rrect(sx, sy, sw, sh, 13.0, Color::rgb(0x121213));
         r.push_axis_clip(sx, sy, sw, sh);
 
         // ---- the real island ------------------------------------------------
@@ -5246,7 +5246,7 @@ impl SettingsUi {
         let tx = x + 42.0;
         let ty = y + 40.0;
         let tile = 88.0;
-        r.fill_rrect(tx, ty, tile, tile, 24.0, Color::rgb(0x262628));
+        r.fill_rrect(tx, ty, tile, tile, 24.0, Color::rgb(0x1B1B1D));
         r.stroke_rrect(
             tx + 0.5,
             ty + 0.5,
